@@ -407,7 +407,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("root", nargs="?")
     parser.add_argument("--config")
     parser.add_argument("--apply", action="store_true")
-    parser.add_argument("--move-root", default="Organized Notes")
+    parser.add_argument("--move-root", default=".")
     parser.add_argument(
         "--confirm-reorg-risk",
         action="store_true",
@@ -607,26 +607,49 @@ def config_hash(config: dict[str, Any], max_chars: int, language: str) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
-def detect_language(root: Path, max_chars: int = 500_000) -> str:
+def language_signal(text: str, max_chars: int) -> tuple[int, int]:
     han = 0
     latin = 0
     seen = 0
-    for absolute in walk_md(root, EXCLUDE_SOURCE_DIRS):
-        try:
-            text = read_text(absolute)
-        except OSError:
-            continue
-        for char in text:
-            if char.isascii() and char.isalpha():
-                latin += 1
-            elif is_cjk(char):
-                han += 2
-            seen += 1
-            if seen >= max_chars:
-                break
+    for char in text:
+        if char.isascii() and char.isalpha():
+            latin += 1
+        elif is_cjk(char):
+            han += 1
+        seen += 1
         if seen >= max_chars:
             break
-    return "zh" if han > latin * 0.35 else "en"
+    return han, latin
+
+
+def language_from_text(text: str, max_chars: int) -> str | None:
+    han, latin = language_signal(text, max_chars)
+    if not han and not latin:
+        return None
+    if han > latin:
+        return "zh"
+    if latin > han:
+        return "en"
+    return None
+
+
+def detect_language(root: Path, max_chars: int = 500_000) -> str:
+    home = root / "Home.md"
+    if home.exists():
+        try:
+            home_language = language_from_text(read_text(home), max_chars)
+        except OSError:
+            home_language = None
+        if home_language:
+            return home_language
+
+    filenames = "\n".join(
+        str(path.relative_to(root)).replace(os.sep, "/")
+        for path in walk_md(root, EXCLUDE_SOURCE_DIRS)
+        if path.name != "Home.md"
+    )
+    filename_language = language_from_text(filenames, max_chars)
+    return filename_language or "en"
 
 
 def load_config(root: Path, config_path: str | None, language: str) -> dict[str, Any]:
@@ -784,12 +807,15 @@ def safe_segment(value: str) -> str:
 def plan_moves(notes: list[Note], theme_by_id: dict[str, dict[str, Any]], move_root: str) -> dict[str, str]:
     used: dict[str, str] = {}
     move_map: dict[str, str] = {}
+    root = Path(move_root)
     for note in notes:
         theme = theme_by_id[note.primary]
         ext = Path(note.rel).suffix or ".md"
         name = Path(note.rel).stem
-        directory = Path(move_root) / safe_segment(theme["title"])
+        directory = root / safe_segment(theme["title"])
         candidate = str(directory / f"{safe_segment(name)}{ext}")
+        if move_root in {"", "."}:
+            candidate = str(Path(safe_segment(theme["title"])) / f"{safe_segment(name)}{ext}")
         candidate = candidate.replace(os.sep, "/")
         if candidate == note.rel:
             move_map[note.rel] = note.rel

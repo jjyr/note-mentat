@@ -142,7 +142,7 @@ Do not rewrite the user's original note body.
 ## Classification Rules
 
 - Classify from path, filename, headings, and body.
-- Detect main language before choosing default labels and topic names.
+- Choose output language before choosing default labels and topic names. Priority: explicit user request, primary language of existing `Home.md`, primary language of source filenames and folder names, then English.
 - A short fragment is fewer than 5 non-empty lines or fewer than 300 characters.
 - Similar notes use lightweight token overlap from path, filename, body, primary theme, and related themes.
 - Cache validity uses mtime, size, config hash, language, and token extraction limit.
