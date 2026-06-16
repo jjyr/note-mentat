@@ -4,19 +4,21 @@ Use this reference when you need exact command syntax, script options, config sh
 
 ## Commands
 
-Dry-run first when the vault is large or unfamiliar. Omit `--apply` for dry-run.
-
-```sh
-python3 <installed note-mentat-index skill>/scripts/organize_notes.py index /path/to/vault
-```
-
-Apply an index refresh:
+Index applies directly when the user invokes `note-mentat-index`. Use `--apply` for script-based execution.
 
 ```sh
 python3 <installed note-mentat-index skill>/scripts/organize_notes.py index /path/to/vault --apply
 ```
 
+Optional preview, only when the user asks for it:
+
+```sh
+python3 <installed note-mentat-index skill>/scripts/organize_notes.py index /path/to/vault
+```
+
 Index, then move source notes:
+
+Before adding `--apply`, warn the user that file organization and links may change. Confirm that they have a backup, a git commit, or explicit acceptance to run without either.
 
 ```sh
 python3 <installed note-mentat-index skill>/scripts/organize_notes.py move /path/to/vault --move-root "Organized Notes" --apply
@@ -56,6 +58,13 @@ python3 <installed note-mentat-index skill>/scripts/organize_notes.py schedule /
 }
 ```
 
+## First-Run Initialization
+
+Before the first apply, check [vault-format.md](vault-format.md). If the vault has not been indexed before:
+
+1. Ensure `.note-mentat/` is ignored by git when the vault is a git repo.
+2. Recommend a git commit or backup before applying the first index pass.
+
 ## Index Internals
 
 - Reads source Markdown except `.git`, `.obsidian`, `.trash`, `node_modules`, `Indexes`, `Collections`, and `.note-mentat`.
@@ -71,6 +80,8 @@ python3 <installed note-mentat-index skill>/scripts/organize_notes.py schedule /
 - Sensitive notes are linked only; snippets are not copied into collection pages.
 
 ## Move Rules
+
+Do not apply this command until the user confirms backup/git commit/explicit acceptance. Dry-run is safe because it only reports planned moves.
 
 `move` first computes the same classification, then maps each source note to:
 

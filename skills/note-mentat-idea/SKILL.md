@@ -17,14 +17,15 @@ Derive a new idea from the user's existing knowledge base. Read first, synthesiz
    - a project or product idea
    - a game or creative concept
    - an essay outline or argument
-4. Read generated navigation first:
+4. Read the shared vault format reference at [../note-mentat-index/references/vault-format.md](../note-mentat-index/references/vault-format.md) before interpreting generated pages.
+5. Read generated navigation first:
    - `Home.md`
    - relevant `Indexes/*.md`
    - relevant `Collections/*.md`
-5. Read only source notes needed to support the requested scope. Prefer notes linked from indexes and nearby-note blocks.
-6. Infer the vault's main language from generated pages and answer in that language unless the user asks otherwise.
-7. Produce one strong idea by default. Offer alternatives only if the user asks for options.
-8. Cite exact note paths or wiki links that support the idea.
+6. Read only source notes needed to support the requested scope. Prefer notes linked from indexes and nearby-note blocks.
+7. Infer the vault's main language from generated pages and answer in that language unless the user asks otherwise.
+8. Produce one strong idea by default. Offer alternatives only if the user asks for options.
+9. Cite exact note paths or wiki links that support the idea.
 
 ## Synthesis Rules
 

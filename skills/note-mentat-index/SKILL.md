@@ -11,20 +11,26 @@ Create or refresh generated vault indexes without moving original notes. Prefer 
 
 1. Read repository-local `AGENTS.md` or `CLAUDE.md` first when present.
 2. Identify the vault root. If unclear, use the current working directory.
-3. Run a dry-run first for large or unfamiliar vaults.
-4. Detect the vault's main language and generate `Home.md`, index pages, collection pages, and related blocks in that language. Override only when the user asks.
-5. Update only generated artifacts that changed:
+3. Check whether the vault has been indexed before. If `.note-mentat/cache.json` is missing and no source note contains `note-mentat:related:start`, show the first-run initialization flow from [references/vault-format.md](references/vault-format.md).
+4. On first run, make sure `.note-mentat/` is ignored by git when the vault is a git repo, then recommend a git commit or backup before applying.
+5. Apply indexing directly when the user invokes this skill. A dry-run is optional only when the user asks for preview.
+6. Detect the vault's main language and generate `Home.md`, index pages, collection pages, and related blocks in that language. Override only when the user asks.
+7. Follow the generated layout and related-block rules in [references/vault-format.md](references/vault-format.md).
+8. Update only generated artifacts that changed:
    - `Home.md`
    - `Indexes/*.md`
    - `Collections/*.md`
    - replaceable `## Related` blocks in source notes
-6. Do not delete, move, or rename original notes.
-7. For sensitive notes, link only. Do not copy snippets into collection pages.
-8. Validate generated links and report summary counts.
+9. Do not delete, move, or rename original notes.
+10. For sensitive notes, link only. Do not copy snippets into collection pages.
+11. Validate generated links and report summary counts.
 
 ## Script
 
-Use the bundled Python script when deterministic maintenance is enough. For exact commands, options, config shape, cache behavior, index internals, and validation commands, read [references/script-usage.md](references/script-usage.md).
+Use the bundled Python script when deterministic maintenance is enough. For exact commands, options, config shape, cache behavior, index internals, generated vault format, and validation commands, read:
+
+- [references/script-usage.md](references/script-usage.md)
+- [references/vault-format.md](references/vault-format.md)
 
 ## Index Behavior
 

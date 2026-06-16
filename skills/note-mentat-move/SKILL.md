@@ -23,19 +23,23 @@ Do not run `move --apply` until the user confirms. A dry-run is allowed before c
 2. Identify the vault root and the desired move root. Default: `Organized Notes/`.
 3. Dry-run first unless the user explicitly requested immediate apply.
 4. Before apply, show the confirmation warning and verify backup/git commit/explicit acceptance.
-5. Refresh the generated index structure first:
+5. Follow the generated layout and related-block rules in the shared vault format reference at [../note-mentat-index/references/vault-format.md](../note-mentat-index/references/vault-format.md).
+6. Refresh the generated index structure first:
    - `Home.md`
    - `Indexes/*.md`
    - `Collections/*.md`
    - replaceable `## Related` blocks
-6. Move each source note to `<move-root>/<Theme Title>/<safe filename>.md`.
-7. Rewrite exact path-style wiki links and Markdown `.md` links from old paths to new paths.
-8. Do not move generated `Indexes/`, `Collections/`, `.obsidian`, `.git`, `.trash`, `node_modules`, or `.note-mentat`.
-9. Validate generated links and report moved files.
+7. Move each source note to `<move-root>/<Theme Title>/<safe filename>.md`.
+8. Rewrite exact path-style wiki links and Markdown `.md` links from old paths to new paths.
+9. Do not move generated `Indexes/`, `Collections/`, `.obsidian`, `.git`, `.trash`, `node_modules`, or `.note-mentat`.
+10. Validate generated links and report moved files.
 
 ## Script
 
-Use the bundled Python script when deterministic moving is enough. For exact commands, options, config shape, cache behavior, index internals, move rules, and validation commands, read [references/script-usage.md](references/script-usage.md).
+Use the bundled Python script when deterministic moving is enough. For exact commands, options, config shape, cache behavior, index internals, move rules, generated vault format, and validation commands, read:
+
+- [../note-mentat-index/references/script-usage.md](../note-mentat-index/references/script-usage.md)
+- [../note-mentat-index/references/vault-format.md](../note-mentat-index/references/vault-format.md)
 
 ## Safety
 

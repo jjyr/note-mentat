@@ -4,6 +4,8 @@ Note Mentat is a portable skill pack for organizing and understanding Markdown n
 
 The package installs multiple skills with the `note-mentat-` prefix. Install once, then invoke the specific skill you need.
 
+Shared rules live under `skills/note-mentat-index/references/`. Other skills reference those files instead of carrying their own copies.
+
 ## Install
 
 Recommended install via [`vercel-labs/skills`](https://github.com/vercel-labs/skills):
