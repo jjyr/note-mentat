@@ -5,7 +5,7 @@ description: Use when setting up, inspecting, pausing, resuming, stopping, or ca
 
 # Note Mentat Schedule
 
-Set up and manage recurring indexing for a note vault. Prefer `note-mentat-index` for scheduled work. Do not schedule `note-mentat-move` unless the user explicitly asks.
+Set up and manage recurring indexing for a note vault. Prefer `note-mentat-index` for scheduled work. Do not schedule `note-mentat-reorg` unless the user explicitly asks.
 
 ## Workflow
 

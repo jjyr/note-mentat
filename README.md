@@ -11,19 +11,13 @@ Shared rules live under `skills/note-mentat-index/references/`. Other skills ref
 Recommended install via [`vercel-labs/skills`](https://github.com/vercel-labs/skills):
 
 ```sh
-npx skills add ~/Workspace/note-mentat
-```
-
-Install from GitHub after publishing this repository:
-
-```sh
-npx skills add owner/note-mentat
+npx skills add jjyr/note-mentat
 ```
 
 List available skills before installing:
 
 ```sh
-npx skills add ~/Workspace/note-mentat --list
+npx skills add jjyr/note-mentat --list
 ```
 
 ## Skills
@@ -45,14 +39,14 @@ Use $note-mentat-index on this Obsidian vault.
 
 Generated Home pages, indexes, collections, and related blocks use the vault's main language by default.
 
-### `note-mentat-move`
+### `note-mentat-reorg`
 
-Index the vault, then move source notes into theme folders.
+Index the vault, then reorganize source notes into theme folders.
 
-This mode changes file organization and links. The skill should warn the user to back up the vault or make a git commit before applying moves.
+This mode changes file organization and links. If the vault is a clean git repo, it can apply directly. If the vault is dirty or not under git, the skill warns the user to back up the vault or make a git commit, then waits for confirmation before applying.
 
 ```text
-Use $note-mentat-move on this Markdown note folder.
+Use $note-mentat-reorg on this Markdown note folder.
 ```
 
 ### `note-mentat-schedule`
@@ -66,7 +60,7 @@ Use $note-mentat-schedule to set up scheduled indexing for this vault.
 Use $note-mentat-schedule to cancel scheduled indexing for this vault.
 ```
 
-The skill asks for cadence, wall-clock time, and timezone before creating anything. For stop or cancel requests, it finds the matching scheduled job and asks for confirmation before disabling or deleting it. Scheduled jobs should run `$note-mentat-index`, not `$note-mentat-move`, unless you explicitly request moving files on a schedule.
+The skill asks for cadence, wall-clock time, and timezone before creating anything. For stop or cancel requests, it finds the matching scheduled job and asks for confirmation before disabling or deleting it. Scheduled jobs should run `$note-mentat-index`, not `$note-mentat-reorg`, unless you explicitly request reorganization on a schedule.
 
 ### `note-mentat-read`
 

@@ -16,12 +16,18 @@ Optional preview, only when the user asks for it:
 python3 <installed note-mentat-index skill>/scripts/organize_notes.py index /path/to/vault
 ```
 
-Index, then move source notes:
+Index, then reorganize source notes:
 
-Before adding `--apply`, warn the user that file organization and links may change. Confirm that they have a backup, a git commit, or explicit acceptance to run without either.
+Before applying, inspect the vault's git state. If it is a clean git repo, apply directly. If it is dirty or not under git, warn the user that file organization and links may change, recommend a backup or git commit, and wait for explicit confirmation. After confirmation, apply directly; do not run an extra dry-run unless the user asks for preview.
 
 ```sh
-python3 <installed note-mentat-index skill>/scripts/organize_notes.py move /path/to/vault --move-root "Organized Notes" --apply
+python3 <installed note-mentat-index skill>/scripts/organize_notes.py reorg /path/to/vault --move-root "Organized Notes" --apply
+```
+
+For a dirty or non-git vault after explicit user confirmation:
+
+```sh
+python3 <installed note-mentat-index skill>/scripts/organize_notes.py reorg /path/to/vault --move-root "Organized Notes" --apply --confirm-reorg-risk
 ```
 
 Schedule mode does not schedule by itself. It prints instructions for the agent to use `note-mentat-schedule` to set up, inspect, stop, or cancel scheduled indexing with native Automations or another reliable scheduler when available.
@@ -37,7 +43,8 @@ python3 <installed note-mentat-index skill>/scripts/organize_notes.py schedule /
 - `--language auto|en|zh`: choose output language. Default: `auto`.
 - `--max-chars N`: cap body text used for classification and token extraction. Default: `0`, meaning full note.
 - `--no-cache`: ignore `.note-mentat/cache.json` and analyze all notes.
-- `--move-root DIR`: destination root for `move`. Default: `Organized Notes`.
+- `--move-root DIR`: destination root for `reorg`. Default: `Organized Notes`.
+- `--confirm-reorg-risk`: allow `reorg --apply` on a dirty or non-git vault. Use only after explicit user confirmation.
 
 ## Config Shape
 
@@ -79,17 +86,17 @@ Before the first apply, check [vault-format.md](vault-format.md). If the vault h
 - Writes generated files only when content differs from disk.
 - Sensitive notes are linked only; snippets are not copied into collection pages.
 
-## Move Rules
+## Reorg Rules
 
-Do not apply this command until the user confirms backup/git commit/explicit acceptance. Dry-run is safe because it only reports planned moves.
+If the vault is a clean git repo, apply directly. If the vault is dirty or not under git, warn the user to commit or back up and require explicit confirmation before applying. Use preview only when the user asks for it.
 
-`move` first computes the same classification, then maps each source note to:
+`reorg` first computes the same classification, then maps each source note to:
 
 ```text
 <move-root>/<Theme Title>/<safe filename>.md
 ```
 
-It rewrites exact path-style wiki links and Markdown `.md` links from old paths to new paths, regenerates `## Related`, writes the destination file, then removes the old source file after the new file is written. Dry-run reports `movedFiles`.
+It rewrites exact path-style wiki links and Markdown `.md` links from old paths to new paths, regenerates `## Related`, writes the destination file, then removes the old source file after the new file is written. Preview mode reports `movedFiles` without writing.
 
 ## Validation
 

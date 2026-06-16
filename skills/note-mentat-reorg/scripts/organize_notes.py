@@ -8,6 +8,7 @@ import math
 import os
 import re
 import shutil
+import subprocess
 import sys
 import time
 import unicodedata
@@ -401,12 +402,17 @@ def parse_args() -> argparse.Namespace:
         "command",
         nargs="?",
         default="index",
-        choices=["index", "move", "schedule", "rebuild", "reorganize", "setup"],
+        choices=["index", "reorg", "schedule", "rebuild", "reorganize", "setup"],
     )
     parser.add_argument("root", nargs="?")
     parser.add_argument("--config")
     parser.add_argument("--apply", action="store_true")
     parser.add_argument("--move-root", default="Organized Notes")
+    parser.add_argument(
+        "--confirm-reorg-risk",
+        action="store_true",
+        help="Allow reorg apply when the vault is dirty or not under git. Use only after explicit user confirmation.",
+    )
     parser.add_argument("--language", choices=["auto", "en", "zh"], default="auto")
     parser.add_argument(
         "--max-chars",
@@ -420,6 +426,35 @@ def parse_args() -> argparse.Namespace:
 
 def read_text(path: Path) -> str:
     return path.read_text(encoding="utf-8", errors="replace")
+
+
+def reorg_git_state(root: Path) -> dict[str, Any]:
+    git = shutil.which("git")
+    if git is None:
+        return {"state": "git-unavailable", "clean": False, "details": "git command not found"}
+    try:
+        inside = subprocess.run(
+            [git, "-C", str(root), "rev-parse", "--is-inside-work-tree"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if inside.returncode != 0 or inside.stdout.strip() != "true":
+            return {"state": "not-git", "clean": False, "details": "vault is not inside a git work tree"}
+        status = subprocess.run(
+            [git, "-C", str(root), "status", "--short"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError as exc:
+        return {"state": "git-error", "clean": False, "details": str(exc)}
+    if status.returncode != 0:
+        return {"state": "git-error", "clean": False, "details": status.stderr.strip()}
+    dirty = status.stdout.strip()
+    if dirty:
+        return {"state": "dirty", "clean": False, "details": dirty}
+    return {"state": "clean", "clean": True, "details": "git status --short is empty"}
 
 
 def write_text_if_changed(root: Path, rel: str, content: str, apply: bool, changed: list[str]) -> bool:
@@ -999,7 +1034,7 @@ def build_outputs(
 
 def main() -> int:
     args = parse_args()
-    command = {"rebuild": "index", "reorganize": "move", "setup": "schedule"}.get(args.command, args.command)
+    command = {"rebuild": "index", "reorganize": "reorg", "setup": "schedule"}.get(args.command, args.command)
     if not args.root:
         print("Missing vault root.", file=sys.stderr)
         return 2
@@ -1013,6 +1048,17 @@ def main() -> int:
             "recommendedPrompt": f"Use $note-mentat-schedule to set up scheduled indexing for {root}. Scheduled runs should use $note-mentat-index, apply changes, validate generated wiki links, and report the summary.",
         }, ensure_ascii=False, indent=2))
         return 0
+
+    if command == "reorg" and args.apply:
+        git_state = reorg_git_state(root)
+        if not git_state["clean"] and not args.confirm_reorg_risk:
+            print(json.dumps({
+                "error": "reorg_requires_confirmation",
+                "root": str(root),
+                "git": git_state,
+                "action": "Commit or back up the vault, or get explicit user acceptance, then rerun with --confirm-reorg-risk.",
+            }, ensure_ascii=False, indent=2), file=sys.stderr)
+            return 3
 
     language = detect_language(root) if args.language == "auto" else args.language
     labels = LABELS[language]
@@ -1043,7 +1089,7 @@ def main() -> int:
 
     move_map: dict[str, str] = {note.rel: note.rel for note in notes}
     moved_files: list[dict[str, str]] = []
-    if command == "move":
+    if command == "reorg":
         move_map = plan_moves(notes, theme_by_id, args.move_root)
         for note in notes:
             destination = move_map[note.original_rel]
