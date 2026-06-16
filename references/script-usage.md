@@ -1,19 +1,19 @@
 # Note Mentat Script Usage
 
-Use this reference when you need exact command syntax, script options, config shape, cache behavior, or implementation details for `scripts/organize_notes.py`.
+Use this reference when you need exact command syntax, script options, config shape, cache behavior, or implementation details for the local `scripts/organize_notes.py` bundled with the installed skill.
 
 ## Commands
 
 Index applies directly when the user invokes `note-mentat-index`. Use `--apply` for script-based execution.
 
 ```sh
-python3 <installed note-mentat-index skill>/scripts/organize_notes.py index /path/to/vault --apply
+python3 <installed skill>/scripts/organize_notes.py index /path/to/vault --apply
 ```
 
 Optional preview, only when the user asks for it:
 
 ```sh
-python3 <installed note-mentat-index skill>/scripts/organize_notes.py index /path/to/vault
+python3 <installed skill>/scripts/organize_notes.py index /path/to/vault
 ```
 
 Index, then reorganize source notes:
@@ -21,19 +21,19 @@ Index, then reorganize source notes:
 Before applying, inspect the vault's git state. If it is a clean git repo, apply directly. If it is dirty or not under git, warn the user that file organization and links may change, recommend a backup or git commit, and wait for explicit confirmation. After confirmation, apply directly; do not run an extra dry-run unless the user asks for preview.
 
 ```sh
-python3 <installed note-mentat-index skill>/scripts/organize_notes.py reorg /path/to/vault --move-root "Organized Notes" --apply
+python3 <installed skill>/scripts/organize_notes.py reorg /path/to/vault --move-root "Organized Notes" --apply
 ```
 
 For a dirty or non-git vault after explicit user confirmation:
 
 ```sh
-python3 <installed note-mentat-index skill>/scripts/organize_notes.py reorg /path/to/vault --move-root "Organized Notes" --apply --confirm-reorg-risk
+python3 <installed skill>/scripts/organize_notes.py reorg /path/to/vault --move-root "Organized Notes" --apply --confirm-reorg-risk
 ```
 
 Schedule mode does not schedule by itself. It prints instructions for the agent to use `note-mentat-schedule` to set up, inspect, stop, or cancel scheduled indexing with native Automations or another reliable scheduler when available.
 
 ```sh
-python3 <installed note-mentat-index skill>/scripts/organize_notes.py schedule /path/to/vault
+python3 <installed skill>/scripts/organize_notes.py schedule /path/to/vault
 ```
 
 ## Options

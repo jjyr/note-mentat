@@ -17,7 +17,7 @@ Derive a new idea from the user's existing knowledge base. Read first, synthesiz
    - a project or product idea
    - a game or creative concept
    - an essay outline or argument
-4. Read the shared vault format reference at [../note-mentat-index/references/vault-format.md](../note-mentat-index/references/vault-format.md) before interpreting generated pages.
+4. Read the shared vault format reference at [references/vault-format.md](references/vault-format.md) before interpreting generated pages.
 5. Read generated navigation first:
    - `Home.md`
    - relevant `Indexes/*.md`

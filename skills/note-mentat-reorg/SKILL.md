@@ -22,7 +22,7 @@ For script execution, clean git vaults use `reorg --apply`. Dirty or non-git vau
 2. Identify the vault root and the desired reorg root. Default: `Organized Notes/`.
 3. Check whether the vault is a clean git repo with `git -C <vault-root> status --short`.
 4. If clean, run apply directly. If dirty or non-git, warn the user to commit or back up, then apply with `--confirm-reorg-risk` only after explicit confirmation.
-5. Follow the generated layout and related-block rules in the shared vault format reference at [../note-mentat-index/references/vault-format.md](../note-mentat-index/references/vault-format.md).
+5. Follow the generated layout and related-block rules in the shared vault format reference at [references/vault-format.md](references/vault-format.md).
 6. Refresh the generated index structure first:
    - `Home.md`
    - `Indexes/*.md`
@@ -37,8 +37,8 @@ For script execution, clean git vaults use `reorg --apply`. Dirty or non-git vau
 
 Use the bundled Python script when deterministic reorganization is enough. For exact commands, options, config shape, cache behavior, index internals, reorg rules, generated vault format, and validation commands, read:
 
-- [../note-mentat-index/references/script-usage.md](../note-mentat-index/references/script-usage.md)
-- [../note-mentat-index/references/vault-format.md](../note-mentat-index/references/vault-format.md)
+- [references/script-usage.md](references/script-usage.md)
+- [references/vault-format.md](references/vault-format.md)
 
 ## Safety
 

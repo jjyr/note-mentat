@@ -11,7 +11,7 @@ Read and understand a note vault from its generated map. Read first; do not inde
 
 1. Read repository-local `AGENTS.md` or `CLAUDE.md` first when present.
 2. Identify the vault root. If unclear, use the current working directory.
-3. Read the shared vault format reference at [../note-mentat-index/references/vault-format.md](../note-mentat-index/references/vault-format.md) before interpreting generated pages.
+3. Read the shared vault format reference at [references/vault-format.md](references/vault-format.md) before interpreting generated pages.
 4. Read generated navigation first:
    - `Home.md`
    - `Indexes/*.md`

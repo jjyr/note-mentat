@@ -4,7 +4,7 @@ Note Mentat is a portable skill pack for organizing and understanding Markdown n
 
 The package installs multiple skills with the `note-mentat-` prefix. Install once, then invoke the specific skill you need.
 
-Shared rules live under `skills/note-mentat-index/references/`. Other skills reference those files instead of carrying their own copies.
+Shared rules live under top-level `references/`, and shared code lives under top-level `scripts/`. Skill folders expose those resources through local `references/` and `scripts/` links so each installed skill can still resolve resources from its own directory.
 
 ## Install
 
