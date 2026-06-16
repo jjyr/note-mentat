@@ -1,0 +1,95 @@
+# Note Mentat
+
+Note Mentat is a portable skill pack for organizing and understanding Markdown note vaults. It is optimized for Obsidian because wiki links create native backlinks, but it can work with any folder of Markdown notes.
+
+The package installs multiple skills with the `note-mentat-` prefix. Install once, then invoke the specific skill you need.
+
+## Install
+
+Recommended install via [`vercel-labs/skills`](https://github.com/vercel-labs/skills):
+
+```sh
+npx skills add ~/Workspace/note-mentat
+```
+
+Install from GitHub after publishing this repository:
+
+```sh
+npx skills add owner/note-mentat
+```
+
+List available skills before installing:
+
+```sh
+npx skills add ~/Workspace/note-mentat --list
+```
+
+## Skills
+
+### `note-mentat-index`
+
+Create or refresh generated vault indexes without moving source notes.
+
+Use it to update:
+
+- `Home.md`
+- topic indexes under `Indexes/`
+- short-note collections under `Collections/`
+- reciprocal wiki links between source notes, indexes, collections, and nearby notes
+
+```text
+Use $note-mentat-index on this Obsidian vault.
+```
+
+Generated Home pages, indexes, collections, and related blocks use the vault's main language by default.
+
+### `note-mentat-move`
+
+Index the vault, then move source notes into theme folders.
+
+This mode changes file organization and links. The skill should warn the user to back up the vault or make a git commit before applying moves.
+
+```text
+Use $note-mentat-move on this Markdown note folder.
+```
+
+### `note-mentat-schedule`
+
+Set up, inspect, pause, resume, stop, or cancel scheduled indexing.
+
+This skill requires an agent harness that can create or manage scheduled jobs. Use it in environments such as Codex App or Claude Code when they expose native Automations or scheduling support.
+
+```text
+Use $note-mentat-schedule to set up scheduled indexing for this vault.
+Use $note-mentat-schedule to cancel scheduled indexing for this vault.
+```
+
+The skill asks for cadence, wall-clock time, and timezone before creating anything. For stop or cancel requests, it finds the matching scheduled job and asks for confirmation before disabling or deleting it. Scheduled jobs should run `$note-mentat-index`, not `$note-mentat-move`, unless you explicitly request moving files on a schedule.
+
+### `note-mentat-read`
+
+Read existing `Home.md`, `Indexes/`, and `Collections/` to help an agent understand a vault before editing.
+
+```text
+Use $note-mentat-read to summarize this vault from its indexes.
+```
+
+### `note-mentat-idea`
+
+Derive a new idea from the existing vault. Give a scope when useful, such as a new blog post, research direction, project concept, game idea, or essay outline.
+
+```text
+Use $note-mentat-idea to find one idea worth continuing from this vault.
+Use $note-mentat-idea to propose a new blog post from this vault.
+```
+
+The skill reads generated indexes first, then follows relevant source notes. It cites source notes and separates evidence from inference.
+
+## Quick Start
+
+Invoke the desired skill from your agent:
+
+```text
+Use $note-mentat-index on this Obsidian vault.
+Use $note-mentat-schedule to set up scheduled indexing for this vault.
+```
