@@ -87,9 +87,7 @@ The skill reads generated indexes first, then follows relevant source notes. It 
 
 ## Quick Start
 
-Invoke the desired skill from your agent:
-
 ```text
-Use $note-mentat-index on this Obsidian vault.
-Use $note-mentat-schedule to set up scheduled indexing for this vault.
+$note-mentat-index this vault
+$note-mentat-schedule set up weekly indexing every Monday at 2pm
 ```
