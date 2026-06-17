@@ -1,50 +1,52 @@
 ---
 name: note-mentat-index
-description: Use when creating or refreshing a Markdown note vault's generated Home page, topic indexes, short-note collections, and reciprocal backlinks without moving source notes. Best for Obsidian vault indexing and incremental index refreshes.
+description: Use when creating or refreshing a Markdown note vault's generated Home page, category indexes, collections, and reciprocal backlinks without moving source notes. Best for Obsidian vault indexing and incremental index refreshes.
 ---
 
 # Note Mentat Index
 
-Create or refresh generated vault indexes without moving original notes. Prefer Obsidian-style wiki links because they create backlinks automatically.
+Refresh generated vault indexes without moving source notes. Python supplies signals; the agent owns language, taxonomy, file assignment, related notes, fragments, and merge decisions.
 
 ## Workflow
 
 1. Read repository-local `AGENTS.md` or `CLAUDE.md` first when present.
 2. Identify the vault root. If unclear, use the current working directory.
-3. Check whether the vault has been indexed before. If `.note-mentat/cache.json` is missing and no source note contains `note-mentat:related:start`, show the first-run initialization flow from [references/vault-format.md](references/vault-format.md).
-4. On first run, make sure `.note-mentat/` is ignored by git when the vault is a git repo, then recommend a git commit or backup before applying.
-5. Apply indexing directly when the user invokes this skill. A dry-run is optional only when the user asks for preview.
-6. Choose the output language with the Language Selection rules below, pass it to the script with `--language zh` or `--language en`, and generate `Home.md`, index pages, collection pages, and related blocks in that language.
-7. Follow the generated layout and related-block rules in [references/vault-format.md](references/vault-format.md).
-8. Update only generated artifacts that changed:
-   - `Home.md`
-   - `Indexes/*.md`
-   - `Collections/*.md`
-   - replaceable `## Related` blocks in source notes
-9. Do not delete, move, or rename original notes.
-10. For sensitive notes, link only. Do not copy snippets into collection pages.
-11. Validate generated links and report summary counts.
+3. If this appears to be the first run (`.note-mentat/state.json` missing and no source note has `note-mentat:related:start`), follow the first-run flow in [references/vault-format.md](references/vault-format.md): git-ignore `.note-mentat/` when applicable and recommend a commit or backup.
+4. Run scan and write inventory:
 
-## Language Selection
+```sh
+python3 <skill>/scripts/organize_notes.py scan <vault> --output .note-mentat/inventory.json
+```
 
-Before calling the script, choose `zh` or `en` in this order:
+5. If scan returns `requiresPlan: false`, report no changes and stop.
+6. Read `.note-mentat/inventory.json`, changed/deleted source notes, and only relevant neighboring notes from `links`, `backlinks`, and `similarity_candidates`.
+7. Decide language and labels. Priority: explicit user request, existing Home language, source filenames/folder names, then English. Put labels in the plan; do not pass language to Python.
+8. Decide taxonomy. Keep existing taxonomy from `.note-mentat/state.json` unless scan signals or source reading justify rename, split, merge, or new category.
+9. Write `.note-mentat/plan.json` following [references/vault-format.md](references/vault-format.md). Include complete taxonomy and only changed/affected file assignments.
+10. Apply indexing:
 
-1. If the user explicitly requested Chinese or English, use that.
-2. Else inspect existing `Home.md` and use its primary language when it is clear.
-3. Else inspect source note filenames and folder names and use their primary language when it is clear.
-4. Else default to English.
+```sh
+python3 <skill>/scripts/organize_notes.py index <vault> --plan-file .note-mentat/plan.json --apply
+```
 
-Always pass the selected language to the script with `--language`. Use script `auto` only as a manual fallback.
+11. Report summary counts and notable changed files.
 
-## Script
+## Agent Decisions
 
-Use the bundled Python script when deterministic maintenance is enough. For exact commands, options, config shape, cache behavior, index internals, generated vault format, and validation commands, read:
+Use Python signals as recall, not authority:
 
-- [references/script-usage.md](references/script-usage.md)
-- [references/vault-format.md](references/vault-format.md)
+- `tokens` and `keyword_candidates` reveal cheap lexical signals.
+- `headings` and `first_line` reveal note intent.
+- `links` and `backlinks` reveal graph context.
+- `fragment_candidate` suggests short notes; agent decides final fragment membership.
+- `similarity_candidates` suggests related notes; agent decides actual related paths.
+- `sensitive` suggests link-only treatment.
 
-## Index Behavior
+Do not invent a plan when scan says no changes unless the user requested taxonomy review.
 
-The index pass analyzes source notes, classifies each note into themes, aggregates short fragments, writes generated pages only when content changes, and reuses `.note-mentat/cache.json` for unchanged notes.
+## References
 
-If automatic classification is weak, inspect generated indexes and patch the theme config or script rules. Keep original note bodies intact.
+Read only as needed:
+
+- [references/vault-format.md](references/vault-format.md) for plan contract and generated page format.
+- [references/script-usage.md](references/script-usage.md) for exact script options and validation behavior.

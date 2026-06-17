@@ -15,7 +15,7 @@ Set up and manage recurring indexing for a note vault. Prefer `note-mentat-index
 4. Prefer native agent Automations when present.
 5. If native Automations are unavailable, use a reliable scheduler only when the environment supports it, such as cron, launchd, systemd timers, or GitHub Actions.
 6. For create or update, ask the user to confirm cadence, wall-clock time, and timezone before creating or changing anything.
-7. Scheduled task should run `note-mentat-index`, apply changes, validate generated links, and report a summary.
+7. Scheduled task should run `note-mentat-index`; that skill scans first, creates a plan only when needed, applies indexing, validates generated links, and reports a summary.
 8. For stop or cancel, locate the matching scheduled job, summarize what will be disabled or deleted, and ask for confirmation before mutating it.
 9. If no scheduler is available, explain that scheduled indexing management is unavailable in the current environment and provide the manual index path.
 

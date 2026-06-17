@@ -29,7 +29,7 @@ Create or refresh generated vault indexes without moving source notes.
 Use it to update:
 
 - `Home.md`
-- topic indexes under `Indexes/`
+- category indexes under `Indexes/`
 - short-note collections under `Collections/`
 - reciprocal wiki links between source notes, indexes, collections, and nearby notes
 
@@ -37,11 +37,11 @@ Use it to update:
 Use $note-mentat-index on this Obsidian vault.
 ```
 
-Generated Home pages, indexes, collections, and related blocks use the vault's main language by default.
+The agent decides language, taxonomy, category assignments, related notes, and fragments from the scan inventory, then the script applies the plan.
 
 ### `note-mentat-reorg`
 
-Index the vault, then reorganize source notes into theme folders.
+Index the vault, then reorganize source notes into category folders.
 
 This mode changes file organization and links. If the vault is a clean git repo, it can apply directly. If the vault is dirty or not under git, the skill warns the user to back up the vault or make a git commit, then waits for confirmation before applying.
 
@@ -84,6 +84,6 @@ The skill reads generated indexes first, then follows relevant source notes. It 
 ## Quick Start
 
 ```text
-$note-mentat-index this vault
-$note-mentat-schedule set up weekly indexing every Monday at 2pm
+$note-mentat-index # index all vault
+$note-mentat-schedule setup weekly indexing every Monday at 2pm
 ```

@@ -6,25 +6,36 @@ import hashlib
 import json
 import math
 import os
+import posixpath
 import re
 import shutil
 import subprocess
 import sys
 import time
 import unicodedata
-from dataclasses import dataclass, field
-from pathlib import Path
+import urllib.parse
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 
-CACHE_VERSION = 1
+STATE_VERSION = 2
+PLAN_VERSION = 1
+
 MARK_START = "<!-- note-mentat:related:start -->"
 MARK_END = "<!-- note-mentat:related:end -->"
-GENERATED_BLOCK_RE = re.compile(
-    r"\n*## (?:Related|关联)\n\n"
+MERGE_START = "<!-- note-mentat:merge:start -->"
+MERGE_END = "<!-- note-mentat:merge:end -->"
+
+GENERATED_RELATED_RE = re.compile(
+    r"\n*## [^\n]+\n\n"
     r"<!-- (?:note-mentat|vault-organizer):related:start -->"
     r"[\s\S]*?"
     r"<!-- (?:note-mentat|vault-organizer):related:end -->\n*",
+    re.MULTILINE,
+)
+GENERATED_MERGE_RE = re.compile(
+    r"\n*<!-- note-mentat:merge:start -->[\s\S]*?<!-- note-mentat:merge:end -->\n*",
     re.MULTILINE,
 )
 
@@ -38,6 +49,7 @@ EXCLUDE_SOURCE_DIRS = {
     ".note-mentat",
 }
 EXCLUDE_VALIDATION_DIRS = {".git", ".obsidian", ".trash", "node_modules", ".note-mentat"}
+NEVER_REMOVE_DIRS = EXCLUDE_VALIDATION_DIRS | {"Indexes", "Collections"}
 
 STOPWORDS = {
     "the",
@@ -50,11 +62,13 @@ STOPWORDS = {
     "into",
     "notes",
     "note",
-    "apple",
     "index",
     "related",
     "home",
     "collection",
+    "collections",
+    "vault",
+    "markdown",
 }
 
 SENSITIVE_TERMS = [
@@ -85,347 +99,522 @@ SENSITIVE_TERMS = [
     "confidential",
 ]
 
-DEFAULT_THEMES = [
-    {
-        "id": "ideas",
-        "title": "Ideas",
-        "file": "Indexes/Ideas.md",
-        "aggregate": "Collections/Idea Fragments.md",
-        "description": "Raw concepts, brainstorms, designs, and creative seeds.",
-        "keywords": ["idea", "ideas", "concept", "brainstorm", "prototype", "mvp"],
-        "related": ["projects", "writing", "games"],
-    },
-    {
-        "id": "games",
-        "title": "Games",
-        "file": "Indexes/Games.md",
-        "aggregate": "Collections/Game Fragments.md",
-        "description": "Game concepts, mechanics, prototypes, levels, and design experiments.",
-        "keywords": ["game", "games", "gamedev", "mechanic", "level", "rogue", "tower defense", "card", "chess", "puzzle", "board game"],
-        "related": ["ideas", "projects", "writing"],
-    },
-    {
-        "id": "ai",
-        "title": "AI and Automation",
-        "file": "Indexes/AI and Automation.md",
-        "aggregate": "Collections/AI Fragments.md",
-        "description": "AI tools, agents, LLM workflows, automation, and human-AI collaboration.",
-        "keywords": ["ai", "agent", "agents", "agentic", "llm", "model", "automation", "workflow", "codex", "claude", "openai", "prompt"],
-        "related": ["projects", "technical", "ideas"],
-    },
-    {
-        "id": "projects",
-        "title": "Projects",
-        "file": "Indexes/Projects.md",
-        "aggregate": "Collections/Project Fragments.md",
-        "description": "Projects, products, tools, roadmaps, and implementation notes.",
-        "keywords": ["project", "projects", "tool", "product", "roadmap", "todo", "task", "workflow", "launch"],
-        "related": ["technical", "ideas", "ai"],
-    },
-    {
-        "id": "technical",
-        "title": "Technical",
-        "file": "Indexes/Technical.md",
-        "aggregate": "Collections/Technical Fragments.md",
-        "description": "Engineering, programming, debugging, protocols, systems, and research.",
-        "keywords": ["code", "debug", "bug", "api", "protocol", "system", "server", "client", "repo", "rust", "go", "python", "database", "error"],
-        "related": ["projects", "work", "ai"],
-    },
-    {
-        "id": "work",
-        "title": "Work",
-        "file": "Indexes/Work.md",
-        "aggregate": "Collections/Work Fragments.md",
-        "description": "Work logs, meetings, plans, task lists, and operational notes.",
-        "keywords": ["work", "meeting", "devlog", "log", "status", "plan", "planning", "review", "standup"],
-        "related": ["projects", "technical"],
-    },
-    {
-        "id": "finance",
-        "title": "Finance",
-        "file": "Indexes/Finance.md",
-        "aggregate": "Collections/Finance Fragments.md",
-        "description": "Investing, markets, crypto, accounting, and financial observations.",
-        "keywords": ["finance", "stock", "stocks", "market", "investment", "investing", "crypto", "eth", "btc", "money", "tax", "accounting", "bank"],
-        "related": ["projects", "personal"],
-    },
-    {
-        "id": "personal",
-        "title": "Personal",
-        "file": "Indexes/Personal.md",
-        "aggregate": "Collections/Personal Fragments.md",
-        "description": "Life admin, travel, health, documents, errands, and private notes.",
-        "keywords": ["personal", "travel", "trip", "health", "medical", "visa", "passport", "family", "home", "appointment", "admin"],
-        "related": ["finance", "writing"],
-    },
-    {
-        "id": "writing",
-        "title": "Writing",
-        "file": "Indexes/Writing.md",
-        "aggregate": "Collections/Writing Fragments.md",
-        "description": "Essays, reflections, drafts, publishing ideas, and thinking notes.",
-        "keywords": ["writing", "essay", "draft", "thought", "reflection", "story", "article", "tweet", "post", "journal"],
-        "related": ["ideas", "personal", "ai"],
-    },
-    {
-        "id": "reference",
-        "title": "Reference",
-        "file": "Indexes/Reference.md",
-        "aggregate": "Collections/Reference Fragments.md",
-        "description": "Collected references, resources, reading notes, and reusable knowledge.",
-        "keywords": ["reference", "resource", "reading", "book", "paper", "link", "quote", "research"],
-        "related": ["technical", "writing"],
-    },
-    {
-        "id": "misc",
-        "title": "Misc",
-        "file": "Indexes/Misc.md",
-        "aggregate": "Collections/Misc Fragments.md",
-        "description": "Notes that do not yet fit a stronger topic.",
-        "keywords": [],
-        "related": ["ideas", "writing"],
-    },
-]
-
-DEFAULT_THEMES_ZH = [
-    {
-        "id": "ideas",
-        "title": "想法",
-        "file": "Indexes/想法.md",
-        "aggregate": "Collections/想法碎片.md",
-        "description": "原始概念、脑暴、设计草稿和创意种子。",
-        "keywords": ["想法", "点子", "概念", "脑暴", "原型", "mvp", "idea", "prototype"],
-        "related": ["projects", "writing", "games"],
-    },
-    {
-        "id": "games",
-        "title": "游戏设计",
-        "file": "Indexes/游戏设计.md",
-        "aggregate": "Collections/游戏碎片.md",
-        "description": "游戏概念、机制、原型、关卡和设计实验。",
-        "keywords": ["游戏", "机制", "关卡", "肉鸽", "塔防", "卡牌", "棋", "拼图", "game", "rogue", "gamedev"],
-        "related": ["ideas", "projects", "writing"],
-    },
-    {
-        "id": "ai",
-        "title": "AI 与自动化",
-        "file": "Indexes/AI 与自动化.md",
-        "aggregate": "Collections/AI 碎片.md",
-        "description": "AI 工具、Agent、LLM 工作流、自动化和人机协作。",
-        "keywords": ["ai", "agent", "智能体", "llm", "模型", "自动化", "workflow", "codex", "claude", "prompt"],
-        "related": ["projects", "technical", "ideas"],
-    },
-    {
-        "id": "projects",
-        "title": "项目",
-        "file": "Indexes/项目.md",
-        "aggregate": "Collections/项目碎片.md",
-        "description": "项目、产品、工具、路线图和实现笔记。",
-        "keywords": ["项目", "工具", "产品", "路线图", "todo", "任务", "workflow", "project", "tool"],
-        "related": ["technical", "ideas", "ai"],
-    },
-    {
-        "id": "technical",
-        "title": "技术",
-        "file": "Indexes/技术.md",
-        "aggregate": "Collections/技术碎片.md",
-        "description": "工程、编程、调试、协议、系统和技术研究。",
-        "keywords": ["代码", "调试", "bug", "api", "协议", "系统", "服务", "客户端", "repo", "rust", "go", "python", "数据库", "error"],
-        "related": ["projects", "work", "ai"],
-    },
-    {
-        "id": "work",
-        "title": "工作",
-        "file": "Indexes/工作.md",
-        "aggregate": "Collections/工作碎片.md",
-        "description": "工作日志、会议、计划、任务列表和运营记录。",
-        "keywords": ["工作", "会议", "日志", "devlog", "状态", "计划", "review", "standup", "work"],
-        "related": ["projects", "technical"],
-    },
-    {
-        "id": "finance",
-        "title": "金融",
-        "file": "Indexes/金融.md",
-        "aggregate": "Collections/金融碎片.md",
-        "description": "投资、市场、Crypto、记账和金融观察。",
-        "keywords": ["金融", "股票", "市场", "投资", "crypto", "eth", "btc", "钱", "税", "记账", "银行", "stock"],
-        "related": ["projects", "personal"],
-    },
-    {
-        "id": "personal",
-        "title": "个人事务",
-        "file": "Indexes/个人事务.md",
-        "aggregate": "Collections/个人事务碎片.md",
-        "description": "生活行政、旅行、健康、文档、预约和私人事项。",
-        "keywords": ["个人", "旅行", "健康", "医疗", "签证", "护照", "家庭", "预约", "生活", "personal", "travel"],
-        "related": ["finance", "writing"],
-    },
-    {
-        "id": "writing",
-        "title": "写作",
-        "file": "Indexes/写作.md",
-        "aggregate": "Collections/写作碎片.md",
-        "description": "文章、随笔、草稿、发布想法和思考记录。",
-        "keywords": ["写作", "文章", "草稿", "思考", "随笔", "故事", "推特", "journal", "writing"],
-        "related": ["ideas", "personal", "ai"],
-    },
-    {
-        "id": "reference",
-        "title": "参考",
-        "file": "Indexes/参考.md",
-        "aggregate": "Collections/参考碎片.md",
-        "description": "参考资料、资源、阅读笔记和可复用知识。",
-        "keywords": ["参考", "资源", "阅读", "书", "论文", "链接", "引用", "研究", "reference"],
-        "related": ["technical", "writing"],
-    },
-    {
-        "id": "misc",
-        "title": "杂项",
-        "file": "Indexes/杂项.md",
-        "aggregate": "Collections/杂项碎片.md",
-        "description": "暂时无法归入强主题的笔记。",
-        "keywords": [],
-        "related": ["ideas", "writing"],
-    },
-]
-
-LABELS = {
-    "en": {
-        "home_title": "Home",
-        "home_quote": "Vault overview and index. Generated by Note Mentat.",
-        "home_body": "This vault is organized non-destructively. Source notes remain in place. Indexes and collections provide structure, backlinks, and a path for promoting fragments into larger notes.",
-        "content_map": "Content Map",
-        "fragment_collections": "Fragment Collections",
-        "organization_rules": "Organization Rules",
-        "rule_new": "New notes should link to the closest topic index.",
-        "rule_short": "Short notes should link to their fragment collection.",
-        "rule_mature": "Mature fragments can be expanded into standalone notes.",
-        "rule_sensitive": "Sensitive notes should be linked, not copied.",
-        "coverage": "Coverage",
-        "source_markdown_files": "Source Markdown files",
-        "topic_indexes": "Topic indexes",
-        "short_fragments": "Short fragments",
-        "home": "Home",
-        "fragment_collection": "Fragment collection",
-        "notes": "Notes",
-        "main_notes": "Main Notes",
-        "fragments": "Fragments",
-        "related_indexes": "Related Indexes",
-        "none": "None yet.",
-        "fragment_overview": "Fragment Overview",
-        "fragment_overview_file": "Collections/Fragment Overview.md",
-        "fragment_overview_quote": "Entry point for all short-note collections.",
-        "fragment_notes": "Fragment notes",
-        "collections": "Collections",
-        "promotion_rule": "Promotion Rule",
-        "promotion_expand": "Expand mature fragments into full notes.",
-        "promotion_keep": "Keep one-line ideas in collections.",
-        "promotion_sensitive": "Link sensitive notes without copying their content.",
-        "short_collection_quote": "Short notes are collected here first. Original notes are preserved.",
-        "indexes": "Indexes",
-        "collected_fragments": "Collected Fragments",
-        "index": "Index",
-        "related": "Related",
-        "related_index_line": "Related indexes",
-        "collection": "Collection",
-        "nearby": "Nearby notes",
-        "sensitive_snippet": "Sensitive or private note: link only; snippet not copied.",
-    },
-    "zh": {
-        "home_title": "Home",
-        "home_quote": "Vault 总览和索引。由 Note Mentat 生成。",
-        "home_body": "这个 vault 使用非破坏方式整理。原始笔记保留原位，索引页和聚合页提供结构、反向链接，以及把碎片升级成长文的路径。",
-        "content_map": "内容地图",
-        "fragment_collections": "短碎片聚合",
-        "organization_rules": "整理规则",
-        "rule_new": "新笔记应链接到最接近的主题索引。",
-        "rule_short": "短笔记应链接到对应碎片聚合页。",
-        "rule_mature": "成熟碎片可以扩写成独立长文。",
-        "rule_sensitive": "敏感笔记只链接，不复制正文。",
-        "coverage": "当前覆盖",
-        "source_markdown_files": "原始 Markdown 文件",
-        "topic_indexes": "主题索引",
-        "short_fragments": "短碎片",
-        "home": "Home",
-        "fragment_collection": "短碎片聚合",
-        "notes": "笔记数",
-        "main_notes": "主体笔记",
-        "fragments": "短碎片",
-        "related_indexes": "相关索引",
-        "none": "暂无。",
-        "fragment_overview": "短碎片总览",
-        "fragment_overview_file": "Collections/短碎片总览.md",
-        "fragment_overview_quote": "所有短碎片聚合页的入口。",
-        "fragment_notes": "短碎片数",
-        "collections": "聚合页",
-        "promotion_rule": "后续处理规则",
-        "promotion_expand": "成熟碎片扩写成完整笔记。",
-        "promotion_keep": "一句话想法继续保留在聚合页。",
-        "promotion_sensitive": "敏感笔记只链接，不复制正文。",
-        "short_collection_quote": "短笔记先集中在这里。原始笔记仍保留。",
-        "indexes": "对应索引",
-        "collected_fragments": "汇总",
-        "index": "主题",
-        "related": "关联",
-        "related_index_line": "相关主题",
-        "collection": "聚合",
-        "nearby": "相似笔记",
-        "sensitive_snippet": "私人/敏感信息：只保留原文链接，不复制正文。",
-    },
+DEFAULT_LABELS = {
+    "categories": "Categories",
+    "collections": "Collections",
+    "coverage": "Coverage",
+    "source_notes": "Source notes",
+    "notes": "Notes",
+    "fragments": "Fragments",
+    "related_categories": "Related Categories",
+    "rules": "Rules",
+    "include_rules": "Include",
+    "exclude_rules": "Exclude",
+    "collected_fragments": "Collected Fragments",
+    "home": "Home",
+    "index": "Index",
+    "secondary_indexes": "Related indexes",
+    "collection": "Collection",
+    "related_notes": "Related notes",
+    "related_heading": "Related",
+    "none": "None yet.",
+    "merge_sources": "Source Notes",
 }
 
 
 @dataclass
-class Note:
-    rel: str
-    original_rel: str
-    absolute: Path
-    original_absolute: Path
-    mtime_ns: int
-    size: int
-    text: str | None = None
-    chars: int = 0
-    nonempty: int = 0
-    primary: str = "misc"
-    secondary: list[str] = field(default_factory=list)
-    short: bool = False
-    tokens: list[str] = field(default_factory=list)
-    snippet_text: str = ""
-    sensitive: bool = False
-    cached_related_block: str = ""
-    analysis_from_cache: bool = False
+class ScanResult:
+    payload: dict[str, Any]
+    current_paths: set[str]
+    statuses: dict[str, str]
+    previous_state: dict[str, Any]
+
+
+@dataclass
+class PlanContext:
+    plan: dict[str, Any]
+    state: dict[str, Any]
+    scan: ScanResult
+    scope: dict[str, Any]
+    home: dict[str, Any]
+    labels: dict[str, str]
+    categories: list[dict[str, Any]]
+    category_by_id: dict[str, dict[str, Any]]
+    collections: list[dict[str, Any]]
+    collection_by_id: dict[str, dict[str, Any]]
+    assignments: dict[str, dict[str, Any]]
+    deleted_paths: set[str]
+    touched_source_paths: set[str]
+
+
+class PlanError(ValueError):
+    pass
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Organize Markdown note vaults.")
+    parser = argparse.ArgumentParser(description="Scan and apply Note Mentat agent plans.")
     parser.add_argument(
         "command",
         nargs="?",
         default="index",
-        choices=["index", "reorg", "schedule", "rebuild", "reorganize", "setup"],
+        choices=["scan", "index", "reorg", "schedule"],
     )
     parser.add_argument("root", nargs="?")
-    parser.add_argument("--config")
-    parser.add_argument("--apply", action="store_true")
-    parser.add_argument("--move-root", default=".")
+    parser.add_argument("--output", help="Inventory output path for scan. Relative paths are under the vault root.")
+    parser.add_argument("--plan-file", help="Agent-authored Note Mentat plan JSON.")
+    parser.add_argument("--apply", action="store_true", help="Write changes. Without it, report a dry-run summary.")
+    parser.add_argument("--move-root", default=".", help="Optional wrapper dir for reorg destinations.")
     parser.add_argument(
         "--confirm-reorg-risk",
         action="store_true",
-        help="Allow reorg apply when the vault is dirty or not under git. Use only after explicit user confirmation.",
+        help="Allow reorg apply when the vault is dirty or not under git after explicit user confirmation.",
     )
-    parser.add_argument("--language", choices=["auto", "en", "zh"], default="auto")
     parser.add_argument(
         "--max-chars",
         type=int,
         default=0,
-        help="Maximum body characters used for token extraction and classification. 0 means full note.",
+        help="Maximum body characters used for token and keyword signal extraction. 0 means full note.",
     )
-    parser.add_argument("--no-cache", action="store_true")
+    parser.add_argument("--taxonomy-review", action="store_true", help="Force scan requiresPlan for agent taxonomy review.")
+    parser.add_argument("--no-cache", action="store_true", help="Ignore prior state while scanning.")
     return parser.parse_args()
+
+
+def now_iso() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 
 def read_text(path: Path) -> str:
     return path.read_text(encoding="utf-8", errors="replace")
+
+
+def read_bytes(path: Path) -> bytes:
+    return path.read_bytes()
+
+
+def write_json(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def write_text_if_changed(root: Path, rel: str, content: str, apply: bool, changed: list[str]) -> bool:
+    normalized = content.rstrip("\n") + "\n"
+    absolute = root / rel
+    previous = read_text(absolute) if absolute.exists() else None
+    if previous == normalized:
+        return False
+    changed.append(rel)
+    if apply:
+        absolute.parent.mkdir(parents=True, exist_ok=True)
+        absolute.write_text(normalized, encoding="utf-8")
+    return True
+
+
+def state_path(root: Path) -> Path:
+    return root / ".note-mentat" / "state.json"
+
+
+def inventory_path(root: Path) -> Path:
+    return root / ".note-mentat" / "inventory.json"
+
+
+def load_state(root: Path) -> dict[str, Any]:
+    path = state_path(root)
+    if not path.exists():
+        return {"version": STATE_VERSION, "files": {}, "assignments": {}}
+    try:
+        data = json.loads(read_text(path))
+    except json.JSONDecodeError:
+        return {"version": STATE_VERSION, "files": {}, "assignments": {}}
+    if data.get("version") != STATE_VERSION:
+        return {"version": STATE_VERSION, "files": {}, "assignments": {}}
+    data.setdefault("files", {})
+    data.setdefault("assignments", {})
+    return data
+
+
+def strip_generated_blocks(text: str) -> str:
+    text = GENERATED_RELATED_RE.sub("", text)
+    return GENERATED_MERGE_RE.sub("", text)
+
+
+def rel_to_root(path: Path, root: Path) -> str:
+    return str(path.relative_to(root)).replace(os.sep, "/")
+
+
+def without_ext(rel: str) -> str:
+    return rel[:-3] if rel.endswith(".md") else rel
+
+
+def base_title(rel: str) -> str:
+    return Path(rel).stem
+
+
+def wiki_link(rel: str, alias: str | None = None) -> str:
+    target = without_ext(rel)
+    alias = alias or base_title(rel)
+    return f"[[{target}]]" if alias == target else f"[[{target}|{alias}]]"
+
+
+def first_useful_line(text: str) -> str:
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("<!-- note-mentat:"):
+            continue
+        line = re.sub(r"^#{1,6}\s+", "", line)
+        line = re.sub(r"^[-*]\s+", "", line)
+        line = re.sub(r"^\[[ xX]\]\s+", "", line)
+        return re.sub(r"\s+", " ", line.replace("|", "/")).strip()
+    return ""
+
+
+def is_cjk(char: str) -> bool:
+    try:
+        return "CJK UNIFIED IDEOGRAPH" in unicodedata.name(char)
+    except ValueError:
+        return False
+
+
+def sensitive_note(rel: str, text: str) -> bool:
+    haystack = f"{rel}\n{text}".lower()
+    return any(term in haystack for term in SENSITIVE_TERMS)
+
+
+def extract_tokens(rel: str, text: str, max_chars: int) -> list[str]:
+    body = text if max_chars <= 0 else text[:max_chars]
+    source = f"{rel}\n{body}".lower()
+    raw = re.findall(r"[^\W_][\w-]{1,40}", source, flags=re.UNICODE)
+    tokens: set[str] = set()
+    for token in raw:
+        cleaned = token.strip("-_")
+        if len(cleaned) < 2 or cleaned in STOPWORDS:
+            continue
+        tokens.add(cleaned)
+        cjk = "".join(ch for ch in cleaned if is_cjk(ch))
+        if len(cjk) >= 2:
+            for i in range(len(cjk) - 1):
+                tokens.add(cjk[i : i + 2])
+            if len(cjk) <= 8:
+                tokens.add(cjk)
+    return sorted(tokens)[:300]
+
+
+def keyword_candidates(rel: str, text: str, max_chars: int) -> list[dict[str, Any]]:
+    body = text if max_chars <= 0 else text[:max_chars]
+    source = f"{rel}\n{body}".lower()
+    counts: dict[str, int] = {}
+    for token in re.findall(r"[^\W_][\w-]{1,40}", source, flags=re.UNICODE):
+        cleaned = token.strip("-_")
+        if len(cleaned) < 2 or cleaned in STOPWORDS:
+            continue
+        counts[cleaned] = counts.get(cleaned, 0) + 1
+        cjk = "".join(ch for ch in cleaned if is_cjk(ch))
+        if len(cjk) >= 2:
+            for i in range(len(cjk) - 1):
+                pair = cjk[i : i + 2]
+                counts[pair] = counts.get(pair, 0) + 1
+    ranked = sorted(counts.items(), key=lambda item: (-item[1], item[0]))
+    return [{"token": token, "count": count} for token, count in ranked[:30]]
+
+
+def extract_headings(text: str) -> list[str]:
+    headings = []
+    for line in text.splitlines():
+        match = re.match(r"^(#{1,6})\s+(.+?)\s*$", line)
+        if match:
+            headings.append(match.group(2).strip())
+    return headings[:30]
+
+
+def safe_segment(value: str) -> str:
+    normalized = unicodedata.normalize("NFKD", value)
+    value = re.sub(r"[^\w .-]+", "-", normalized, flags=re.UNICODE)
+    value = re.sub(r"\s+", " ", value)
+    value = re.sub(r"-+", "-", value).strip(" .-")
+    return (value[:100] or "Untitled")
+
+
+def safe_rel_path(value: Any, *, require_md: bool = False, allow_dot: bool = False) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise PlanError(f"unsafe path: {value!r}")
+    value = value.strip().replace("\\", "/")
+    if "\x00" in value or value.startswith("~"):
+        raise PlanError(f"unsafe path: {value!r}")
+    if value == "." and allow_dot:
+        return "."
+    pure = PurePosixPath(value)
+    if pure.is_absolute():
+        raise PlanError(f"absolute path is not allowed: {value}")
+    parts = pure.parts
+    if any(part in {"", ".", ".."} for part in parts):
+        raise PlanError(f"path traversal is not allowed: {value}")
+    normalized = pure.as_posix()
+    if require_md and not normalized.endswith(".md"):
+        raise PlanError(f"Markdown path required: {value}")
+    return normalized
+
+
+def safe_source_path(value: Any) -> str:
+    rel = safe_rel_path(value, require_md=True)
+    first = rel.split("/", 1)[0]
+    if first in EXCLUDE_SOURCE_DIRS or rel == "Home.md":
+        raise PlanError(f"not a source note path: {rel}")
+    return rel
+
+
+def safe_dir_path(value: Any) -> str:
+    rel = safe_rel_path(value, allow_dot=False)
+    if rel.endswith(".md"):
+        raise PlanError(f"directory path must not end in .md: {rel}")
+    first = rel.split("/", 1)[0]
+    if first in {".git", ".obsidian", ".trash", "node_modules", ".note-mentat"}:
+        raise PlanError(f"unsafe destination dir: {rel}")
+    return rel
+
+
+def safe_destination_name(value: Any, source_path: str) -> str:
+    if value is None:
+        value = Path(source_path).name
+    if not isinstance(value, str) or "/" in value or "\\" in value:
+        raise PlanError(f"destination_name must be a filename: {value!r}")
+    name = safe_segment(Path(value).stem)
+    return f"{name}.md"
+
+
+def safe_id(value: Any, label: str) -> str:
+    if not isinstance(value, str) or not re.match(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$", value):
+        raise PlanError(f"{label} must be a stable slug id: {value!r}")
+    return value
+
+
+def walk_md(root: Path, exclude_dirs: set[str]) -> list[Path]:
+    out: list[Path] = []
+    for current, dirs, files in os.walk(root):
+        dirs[:] = [d for d in dirs if d not in exclude_dirs]
+        for file in files:
+            if file.endswith(".md"):
+                out.append(Path(current) / file)
+    return sorted(out)
+
+
+def walk_source_md(root: Path, home: str = "Home.md") -> list[Path]:
+    return [path for path in walk_md(root, EXCLUDE_SOURCE_DIRS) if rel_to_root(path, root) != home]
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def extract_wiki_links(text: str) -> list[str]:
+    links = []
+    for match in re.finditer(r"!?\[\[([^\]]+)\]\]", text):
+        target = match.group(1).split("|", 1)[0].strip()
+        if target:
+            links.append(target)
+    return links
+
+
+def extract_markdown_links(text: str) -> list[str]:
+    links = []
+    for match in re.finditer(r"(?<!!)\[[^\]]+\]\(([^)\s]+(?:\.md)(?:#[^)]+)?)\)", text):
+        links.append(match.group(1).strip())
+    return links
+
+
+def strip_anchor(target: str) -> str:
+    return target.split("#", 1)[0].strip()
+
+
+def decode_link_target(target: str) -> str:
+    return urllib.parse.unquote(target).replace("\\", "/")
+
+
+def build_existing_indexes(paths: set[str]) -> tuple[set[str], dict[str, list[str]]]:
+    no_ext = {without_ext(path) for path in paths}
+    by_base_sets: dict[str, set[str]] = {}
+    for path in paths:
+        by_base_sets.setdefault(base_title(path), set()).add(path)
+        by_base_sets.setdefault(without_ext(path), set()).add(path)
+    by_base = {key: sorted(value) for key, value in by_base_sets.items()}
+    return no_ext, by_base
+
+
+def resolve_wiki_target(target: str, existing_paths: set[str], existing_no_ext: set[str], base_index: dict[str, list[str]]) -> str | None:
+    clean = decode_link_target(strip_anchor(target))
+    if not clean:
+        return None
+    if clean.endswith(".md"):
+        clean = clean[:-3]
+    if "/" in clean:
+        return f"{clean}.md" if clean in existing_no_ext else None
+    matches = base_index.get(clean, [])
+    return matches[0] if len(matches) == 1 else None
+
+
+def resolve_markdown_target(current_rel: str, target: str, existing_paths: set[str]) -> str | None:
+    clean = decode_link_target(strip_anchor(target))
+    if not clean.endswith(".md") or re.match(r"^[a-z][a-z0-9+.-]*:", clean, re.I):
+        return None
+    if clean.startswith("/"):
+        candidate = clean.lstrip("/")
+    else:
+        candidate = posixpath.normpath(posixpath.join(posixpath.dirname(current_rel), clean))
+    if candidate.startswith("../"):
+        return None
+    return candidate if candidate in existing_paths else None
+
+
+def note_links(rel: str, text: str, existing_paths: set[str], existing_no_ext: set[str], base_index: dict[str, list[str]]) -> list[dict[str, str]]:
+    out: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for target in extract_wiki_links(text):
+        resolved = resolve_wiki_target(target, existing_paths, existing_no_ext, base_index)
+        record = ("wiki", target)
+        if record not in seen:
+            out.append({"type": "wiki", "target": target, "resolved_path": resolved or ""})
+            seen.add(record)
+    for target in extract_markdown_links(text):
+        resolved = resolve_markdown_target(rel, target, existing_paths)
+        record = ("markdown", target)
+        if record not in seen:
+            out.append({"type": "markdown", "target": target, "resolved_path": resolved or ""})
+            seen.add(record)
+    return out
+
+
+def similarity(a_tokens: list[str], b_tokens: list[str]) -> float:
+    at = set(a_tokens)
+    bt = set(b_tokens)
+    if not at or not bt:
+        return 0.0
+    shared = len(at & bt)
+    if shared == 0:
+        return 0.0
+    return shared / math.sqrt(len(at) * len(bt))
+
+
+def file_inventory(path: Path, root: Path, max_chars: int) -> dict[str, Any]:
+    rel = rel_to_root(path, root)
+    raw = read_bytes(path)
+    raw_text = raw.decode("utf-8", errors="replace")
+    text = strip_generated_blocks(raw_text)
+    stat = path.stat()
+    lines = text.splitlines()
+    nonempty = sum(1 for line in lines if line.strip())
+    tokens = extract_tokens(rel, text, max_chars)
+    return {
+        "path": rel,
+        "mtime_ns": stat.st_mtime_ns,
+        "size": stat.st_size,
+        "sha256": sha256_bytes(raw),
+        "chars": len(text),
+        "nonempty": nonempty,
+        "headings": extract_headings(text),
+        "first_line": first_useful_line(text),
+        "tokens": tokens,
+        "keyword_candidates": keyword_candidates(rel, text, max_chars),
+        "links": [],
+        "backlinks": [],
+        "fragment_candidate": {
+            "value": nonempty < 5 or len(text) < 300,
+            "reason": "nonempty<5 or chars<300",
+        },
+        "sensitive": sensitive_note(rel, text),
+        "similarity_candidates": [],
+    }
+
+
+def build_scan(root: Path, max_chars: int, taxonomy_review: bool, no_cache: bool) -> ScanResult:
+    state = {"version": STATE_VERSION, "files": {}, "assignments": {}} if no_cache else load_state(root)
+    home = state.get("home", {}).get("path", "Home.md")
+    files = walk_source_md(root, home)
+    current = [file_inventory(path, root, max_chars) for path in files]
+    current_paths = {item["path"] for item in current}
+    existing_no_ext, base_index = build_existing_indexes(current_paths)
+
+    previous_files = state.get("files", {})
+    previous_paths = set(previous_files)
+    deleted_paths = sorted(previous_paths - current_paths)
+    deleted_by_sha: dict[str, list[str]] = {}
+    for old_path in deleted_paths:
+        old_sha = previous_files.get(old_path, {}).get("sha256")
+        if old_sha:
+            deleted_by_sha.setdefault(old_sha, []).append(old_path)
+
+    statuses: dict[str, str] = {}
+    for item in current:
+        rel = item["path"]
+        previous = previous_files.get(rel)
+        if not previous:
+            status = "new"
+        elif previous.get("sha256") != item["sha256"]:
+            status = "modified"
+        else:
+            status = "unchanged"
+        if status == "new" and item["sha256"] in deleted_by_sha:
+            status = "moved_candidate"
+            item["moved_candidate"] = deleted_by_sha[item["sha256"]][0]
+        item["status"] = status
+        statuses[rel] = status
+
+    path_to_item = {item["path"]: item for item in current}
+    backlink_map: dict[str, list[str]] = {item["path"]: [] for item in current}
+    for item in current:
+        text = strip_generated_blocks(read_text(root / item["path"]))
+        links = note_links(item["path"], text, current_paths, existing_no_ext, base_index)
+        item["links"] = links
+        for link in links:
+            resolved = link.get("resolved_path")
+            if resolved and resolved in backlink_map and item["path"] not in backlink_map[resolved]:
+                backlink_map[resolved].append(item["path"])
+    for rel, backlinks in backlink_map.items():
+        path_to_item[rel]["backlinks"] = sorted(backlinks)
+
+    for item in current:
+        ranked = []
+        for other in current:
+            if other["path"] == item["path"]:
+                continue
+            score = similarity(item["tokens"], other["tokens"])
+            if score > 0:
+                ranked.append({"path": other["path"], "score": round(score, 4)})
+        item["similarity_candidates"] = sorted(ranked, key=lambda row: (-row["score"], row["path"]))[:8]
+
+    changes = {
+        "new": sorted(path for path, status in statuses.items() if status == "new"),
+        "modified": sorted(path for path, status in statuses.items() if status == "modified"),
+        "moved_candidate": sorted(path for path, status in statuses.items() if status == "moved_candidate"),
+        "deleted": deleted_paths,
+        "unchanged_count": sum(1 for status in statuses.values() if status == "unchanged"),
+    }
+    changed_count = len(changes["new"]) + len(changes["modified"]) + len(changes["moved_candidate"]) + len(deleted_paths)
+    payload = {
+        "inventory_version": 1,
+        "root": str(root),
+        "generatedAt": now_iso(),
+        "statePath": str(state_path(root)),
+        "previousStateFound": state_path(root).exists() and not no_cache,
+        "requiresPlan": taxonomy_review or changed_count > 0,
+        "changes": changes,
+        "files": sorted(current, key=lambda item: item["path"]),
+        "deletedFiles": [
+            {
+                "path": path,
+                "previous": previous_files.get(path, {}),
+            }
+            for path in deleted_paths
+        ],
+        "agentResponsibilities": [
+            "language",
+            "taxonomy",
+            "category boundary rules",
+            "file classification",
+            "related notes",
+            "fragment membership",
+            "merge decisions",
+        ],
+    }
+    return ScanResult(payload=payload, current_paths=current_paths, statuses=statuses, previous_state=state)
 
 
 def reorg_git_state(root: Path) -> dict[str, Any]:
@@ -457,452 +646,559 @@ def reorg_git_state(root: Path) -> dict[str, Any]:
     return {"state": "clean", "clean": True, "details": "git status --short is empty"}
 
 
-def write_text_if_changed(root: Path, rel: str, content: str, apply: bool, changed: list[str]) -> bool:
-    normalized = content.rstrip("\n") + "\n"
-    absolute = root / rel
-    previous = None
-    if absolute.exists():
-        previous = read_text(absolute)
-    if previous == normalized:
-        return False
-    changed.append(rel)
-    if apply:
-        absolute.parent.mkdir(parents=True, exist_ok=True)
-        absolute.write_text(normalized, encoding="utf-8")
-    return True
+def plan_hash(plan: dict[str, Any]) -> str:
+    return hashlib.sha256(json.dumps(plan, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
 
 
-def walk_md(root: Path, exclude_dirs: set[str]) -> list[Path]:
-    out: list[Path] = []
-    for current, dirs, files in os.walk(root):
-        dirs[:] = [d for d in dirs if d not in exclude_dirs]
-        for file in files:
-            if file.endswith(".md"):
-                out.append(Path(current) / file)
-    return sorted(out)
-
-
-def strip_generated_block(text: str) -> str:
-    return GENERATED_BLOCK_RE.sub("", text)
-
-
-def without_ext(rel: str) -> str:
-    return rel[:-3] if rel.endswith(".md") else rel
-
-
-def base_title(rel: str) -> str:
-    return Path(rel).stem
-
-
-def wiki_link(rel: str, alias: str | None = None) -> str:
-    alias = alias or base_title(rel)
-    target = without_ext(rel)
-    return f"[[{target}]]" if alias == target else f"[[{target}|{alias}]]"
-
-
-def first_useful_line(text: str) -> str:
-    for line in text.splitlines():
-        line = line.strip()
-        if not line or line.startswith("<!-- note-mentat:"):
-            continue
-        line = re.sub(r"^#{1,6}\s+", "", line)
-        line = re.sub(r"^[-*]\s+", "", line)
-        line = re.sub(r"^\[[ xX]\]\s+", "", line)
-        return re.sub(r"\s+", " ", line.replace("|", "/")).strip()
-    return ""
-
-
-def is_cjk(char: str) -> bool:
+def load_plan(path: Path) -> dict[str, Any]:
     try:
-        return "CJK UNIFIED IDEOGRAPH" in unicodedata.name(char)
-    except ValueError:
-        return False
+        return json.loads(read_text(path))
+    except json.JSONDecodeError as exc:
+        raise PlanError(f"invalid plan JSON: {exc}") from exc
 
 
-def token_source(note: Note, max_chars: int) -> str:
-    body = note.text or ""
-    if max_chars > 0:
-        body = body[:max_chars]
-    return f"{note.rel}\n{body}".lower()
+def resolve_vault_path(root: Path, value: str) -> Path:
+    path = Path(value)
+    return path if path.is_absolute() else root / path
 
 
-def extract_tokens(note: Note, max_chars: int) -> list[str]:
-    source = token_source(note, max_chars)
-    raw = re.findall(r"[^\W_][\w-]{1,40}", source, flags=re.UNICODE)
-    tokens: set[str] = set()
-    for token in raw:
-        cleaned = token.strip("-_")
-        if len(cleaned) < 2 or cleaned in STOPWORDS:
-            continue
-        tokens.add(cleaned)
-        cjk = "".join(ch for ch in cleaned if is_cjk(ch))
-        if len(cjk) >= 4:
-            for i in range(len(cjk) - 1):
-                tokens.add(cjk[i : i + 2])
-    tokens.add(f"theme:{note.primary}")
-    for item in note.secondary:
-        tokens.add(f"theme:{item}")
-    return sorted(tokens)
+def normalize_labels(plan: dict[str, Any]) -> dict[str, str]:
+    labels = dict(DEFAULT_LABELS)
+    raw = plan.get("labels", {})
+    if isinstance(raw, dict):
+        for key, value in raw.items():
+            if isinstance(key, str) and isinstance(value, str) and value.strip():
+                labels[key] = value.strip()
+    return labels
 
 
-def sensitive_note(rel: str, text: str) -> bool:
-    haystack = f"{rel}\n{text}".lower()
-    return any(term in haystack for term in SENSITIVE_TERMS)
+def validate_taxonomy(plan: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]], list[dict[str, Any]], dict[str, dict[str, Any]]]:
+    taxonomy = plan.get("taxonomy")
+    if not isinstance(taxonomy, dict):
+        raise PlanError("plan.taxonomy is required")
+    raw_categories = taxonomy.get("categories", [])
+    raw_collections = taxonomy.get("collections", [])
+    if not isinstance(raw_categories, list) or not isinstance(raw_collections, list):
+        raise PlanError("taxonomy.categories and taxonomy.collections must be arrays")
+
+    categories: list[dict[str, Any]] = []
+    category_by_id: dict[str, dict[str, Any]] = {}
+    for raw in raw_categories:
+        if not isinstance(raw, dict):
+            raise PlanError("category must be an object")
+        cid = safe_id(raw.get("id"), "category.id")
+        if cid in category_by_id:
+            raise PlanError(f"duplicate category id: {cid}")
+        category = {
+            "id": cid,
+            "title": str(raw.get("title") or cid),
+            "description": str(raw.get("description") or ""),
+            "index_path": safe_rel_path(raw.get("index_path"), require_md=True),
+            "destination_dir": safe_dir_path(raw.get("destination_dir") or raw.get("title") or cid),
+            "related_category_ids": list(raw.get("related_category_ids") or []),
+            "include_rules": [str(item) for item in raw.get("include_rules") or []],
+            "exclude_rules": [str(item) for item in raw.get("exclude_rules") or []],
+        }
+        categories.append(category)
+        category_by_id[cid] = category
+
+    for category in categories:
+        for related_id in category["related_category_ids"]:
+            safe_id(related_id, "related_category_id")
+            if related_id not in category_by_id:
+                raise PlanError(f"unknown related_category_id: {related_id}")
+
+    collections: list[dict[str, Any]] = []
+    collection_by_id: dict[str, dict[str, Any]] = {}
+    for raw in raw_collections:
+        if not isinstance(raw, dict):
+            raise PlanError("collection must be an object")
+        collection_id = safe_id(raw.get("id"), "collection.id")
+        if collection_id in collection_by_id:
+            raise PlanError(f"duplicate collection id: {collection_id}")
+        category_ids = [safe_id(item, "collection.category_id") for item in raw.get("category_ids") or []]
+        for category_id in category_ids:
+            if category_id not in category_by_id:
+                raise PlanError(f"unknown collection category_id: {category_id}")
+        collection = {
+            "id": collection_id,
+            "title": str(raw.get("title") or collection_id),
+            "path": safe_rel_path(raw.get("path"), require_md=True),
+            "description": str(raw.get("description") or ""),
+            "category_ids": category_ids,
+        }
+        collections.append(collection)
+        collection_by_id[collection_id] = collection
+
+    return categories, category_by_id, collections, collection_by_id
 
 
-def make_snippet(note: Note, labels: dict[str, str], max_len: int = 140) -> str:
-    if note.sensitive:
-        return labels["sensitive_snippet"]
-    value = first_useful_line(note.text or "") or base_title(note.rel)
-    return value[:max_len] + "..." if len(value) > max_len else value
-
-
-def score_theme(note: Note, theme: dict[str, Any], max_chars: int) -> int:
-    body = note.text or ""
-    if max_chars > 0:
-        body = body[:max_chars]
-    haystack = f"{note.rel}\n{body}".lower()
-    score = 0
-    top_dir = note.rel.split("/")[0].lower()
-    if top_dir == theme["id"] or top_dir == theme["title"].lower():
-        score += 12
-    for keyword in theme.get("keywords", []):
-        keyword = keyword.lower()
-        if keyword in haystack:
-            score += 6 if keyword in note.rel.lower() else 2
-    return score
-
-
-def classify(note: Note, themes: list[dict[str, Any]], max_chars: int) -> tuple[str, list[str]]:
-    misc = next((theme for theme in themes if theme["id"] == "misc"), themes[-1])
-    best = misc
-    best_score = -1
-    scores: dict[str, int] = {}
-    for theme in themes:
-        score = score_theme(note, theme, max_chars)
-        scores[theme["id"]] = score
-        if score > best_score:
-            best = theme
-            best_score = score
-    secondary = [
-        theme["id"]
-        for theme in themes
-        if theme["id"] != best["id"] and scores[theme["id"]] >= max(4, best_score - 3)
-    ][:3]
-    return best["id"], secondary
-
-
-def config_hash(config: dict[str, Any], max_chars: int, language: str) -> str:
-    payload = json.dumps(
-        {
-            "cache_version": CACHE_VERSION,
-            "themes": config["themes"],
-            "home": config["home"],
-            "max_chars": max_chars,
-            "language": language,
-        },
-        ensure_ascii=False,
-        sort_keys=True,
-    )
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
-
-
-def language_signal(text: str, max_chars: int) -> tuple[int, int]:
-    han = 0
-    latin = 0
-    seen = 0
-    for char in text:
-        if char.isascii() and char.isalpha():
-            latin += 1
-        elif is_cjk(char):
-            han += 1
-        seen += 1
-        if seen >= max_chars:
-            break
-    return han, latin
-
-
-def language_from_text(text: str, max_chars: int) -> str | None:
-    han, latin = language_signal(text, max_chars)
-    if not han and not latin:
-        return None
-    if han > latin:
-        return "zh"
-    if latin > han:
-        return "en"
-    return None
-
-
-def detect_language(root: Path, max_chars: int = 500_000) -> str:
-    home = root / "Home.md"
-    if home.exists():
-        try:
-            home_language = language_from_text(read_text(home), max_chars)
-        except OSError:
-            home_language = None
-        if home_language:
-            return home_language
-
-    filenames = "\n".join(
-        str(path.relative_to(root)).replace(os.sep, "/")
-        for path in walk_md(root, EXCLUDE_SOURCE_DIRS)
-        if path.name != "Home.md"
-    )
-    filename_language = language_from_text(filenames, max_chars)
-    return filename_language or "en"
-
-
-def load_config(root: Path, config_path: str | None, language: str) -> dict[str, Any]:
-    if not config_path:
-        return {"home": "Home.md", "themes": DEFAULT_THEMES_ZH if language == "zh" else DEFAULT_THEMES}
-    absolute = Path(config_path)
-    if not absolute.is_absolute():
-        absolute = root / absolute
-    parsed = json.loads(read_text(absolute))
-    if not parsed.get("themes"):
-        raise ValueError("Config must include a non-empty themes array.")
-    return {"home": parsed.get("home", "Home.md"), "themes": parsed["themes"]}
-
-
-def load_cache(root: Path) -> dict[str, Any]:
-    path = root / ".note-mentat" / "cache.json"
-    if not path.exists():
-        return {"version": CACHE_VERSION, "notes": {}}
-    try:
-        data = json.loads(read_text(path))
-    except json.JSONDecodeError:
-        return {"version": CACHE_VERSION, "notes": {}}
-    if data.get("version") != CACHE_VERSION:
-        return {"version": CACHE_VERSION, "notes": {}}
-    return data
-
-
-def save_cache(root: Path, cache: dict[str, Any], apply: bool) -> None:
-    if not apply:
-        return
-    cache_dir = root / ".note-mentat"
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    (cache_dir / "cache.json").write_text(
-        json.dumps(cache, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
-
-
-def cache_entry_valid(entry: dict[str, Any] | None, stat: os.stat_result, cfg_hash: str) -> bool:
-    if not entry:
-        return False
-    return (
-        entry.get("mtime_ns") == stat.st_mtime_ns
-        and entry.get("size") == stat.st_size
-        and entry.get("config_hash") == cfg_hash
-    )
-
-
-def note_from_cache(rel: str, absolute: Path, stat: os.stat_result, entry: dict[str, Any]) -> Note:
-    return Note(
-        rel=rel,
-        original_rel=rel,
-        absolute=absolute,
-        original_absolute=absolute,
-        mtime_ns=stat.st_mtime_ns,
-        size=stat.st_size,
-        chars=entry["chars"],
-        nonempty=entry["nonempty"],
-        primary=entry["primary"],
-        secondary=list(entry.get("secondary", [])),
-        short=entry["short"],
-        tokens=list(entry.get("tokens", [])),
-        snippet_text=entry.get("snippet_text", ""),
-        sensitive=entry.get("sensitive", False),
-        cached_related_block=entry.get("related_block", ""),
-        analysis_from_cache=True,
-    )
-
-
-def analyze_note(absolute: Path, rel: str, themes: list[dict[str, Any]], max_chars: int, labels: dict[str, str]) -> Note:
-    raw = read_text(absolute)
-    text = strip_generated_block(raw)
-    lines = text.splitlines()
-    note = Note(
-        rel=rel,
-        original_rel=rel,
-        absolute=absolute,
-        original_absolute=absolute,
-        mtime_ns=absolute.stat().st_mtime_ns,
-        size=absolute.stat().st_size,
-        text=text,
-        chars=len(text),
-        nonempty=sum(1 for line in lines if line.strip()),
-    )
-    note.primary, note.secondary = classify(note, themes, max_chars)
-    note.short = note.nonempty < 5 or note.chars < 300
-    note.sensitive = sensitive_note(note.rel, text)
-    note.snippet_text = make_snippet(note, labels)
-    note.tokens = extract_tokens(note, max_chars)
-    return note
-
-
-def note_to_cache_entry(note: Note, cfg_hash: str, related_block: str = "") -> dict[str, Any]:
+def normalize_assignment(
+    path: str,
+    raw: dict[str, Any],
+    category_by_id: dict[str, dict[str, Any]],
+    collection_by_id: dict[str, dict[str, Any]],
+    known_source_paths: set[str],
+    deleted_paths: set[str],
+) -> dict[str, Any]:
+    category_id = safe_id(raw.get("category_id"), "file.category_id")
+    if category_id not in category_by_id:
+        raise PlanError(f"unknown category_id for {path}: {category_id}")
+    secondary = [safe_id(item, "file.secondary_category_id") for item in raw.get("secondary_category_ids") or []]
+    for category in secondary:
+        if category not in category_by_id:
+            raise PlanError(f"unknown secondary_category_id for {path}: {category}")
+    related_paths = [safe_source_path(item) for item in raw.get("related_paths") or []]
+    for related in related_paths:
+        if related in deleted_paths or related not in known_source_paths:
+            raise PlanError(f"unknown related_path for {path}: {related}")
+    is_fragment = bool(raw.get("is_fragment", False))
+    collection_id = raw.get("collection_id")
+    if collection_id in {"", None}:
+        collection_id = None
+    if collection_id is not None:
+        collection_id = safe_id(collection_id, "file.collection_id")
+        if collection_id not in collection_by_id:
+            raise PlanError(f"unknown collection_id for {path}: {collection_id}")
+    if is_fragment and collection_id is None and collection_by_id:
+        raise PlanError(f"fragment file requires collection_id: {path}")
     return {
-        "mtime_ns": note.mtime_ns,
-        "size": note.size,
-        "config_hash": cfg_hash,
-        "chars": note.chars,
-        "nonempty": note.nonempty,
-        "primary": note.primary,
-        "secondary": note.secondary,
-        "short": note.short,
-        "tokens": note.tokens,
-        "snippet_text": note.snippet_text,
-        "sensitive": note.sensitive,
-        "related_block": related_block,
-        "indexed_at": int(time.time()),
+        "category_id": category_id,
+        "secondary_category_ids": secondary,
+        "related_paths": sorted(set(related_paths)),
+        "is_fragment": is_fragment,
+        "collection_id": collection_id,
+        "snippet": str(raw.get("snippet") or ""),
+        "destination_name": safe_destination_name(raw.get("destination_name"), path),
+        "move": bool(raw.get("move", False)),
     }
 
 
-def similarity(a: Note, b: Note) -> float:
-    at = set(a.tokens)
-    bt = set(b.tokens)
-    if not at or not bt:
-        return 0.0
-    shared = 0
-    for token in at:
-        if token in bt:
-            shared += 3 if token.startswith("theme:") else 1
-    if shared == 0:
-        return 0.0
-    return shared / math.sqrt(len(at) * len(bt))
-
-
-def build_nearby(notes: list[Note]) -> dict[str, list[str]]:
-    result: dict[str, list[str]] = {}
-    for note in notes:
-        ranked = [
-            (other.rel, similarity(note, other))
-            for other in notes
-            if other.rel != note.rel
+def merge_assignments(
+    state: dict[str, Any],
+    plan: dict[str, Any],
+    category_by_id: dict[str, dict[str, Any]],
+    collection_by_id: dict[str, dict[str, Any]],
+    known_source_paths: set[str],
+    deleted_paths: set[str],
+) -> dict[str, dict[str, Any]]:
+    assignments: dict[str, dict[str, Any]] = {
+        safe_source_path(path): dict(value)
+        for path, value in (state.get("assignments") or {}).items()
+        if isinstance(value, dict)
+    }
+    for deleted in deleted_paths:
+        assignments.pop(deleted, None)
+    for assignment in assignments.values():
+        assignment["related_paths"] = [
+            path for path in assignment.get("related_paths", []) if path not in deleted_paths
         ]
-        result[note.rel] = [
-            rel
-            for rel, score in sorted(ranked, key=lambda item: (-item[1], item[0]))
-            if score > 0
-        ][:3]
-    return result
+    raw_files = plan.get("files") or {}
+    if not isinstance(raw_files, dict):
+        raise PlanError("plan.files must be an object")
+    for path, raw in raw_files.items():
+        source = safe_source_path(path)
+        if not isinstance(raw, dict):
+            raise PlanError(f"file assignment must be an object: {source}")
+        assignments[source] = normalize_assignment(
+            source,
+            raw,
+            category_by_id,
+            collection_by_id,
+            known_source_paths,
+            deleted_paths,
+        )
+    return assignments
 
 
-def section_list(notes: list[Note], labels: dict[str, str]) -> str:
-    if not notes:
-        return f"- {labels['none']}"
-    return "\n".join(f"- {wiki_link(note.rel)}: {note.snippet_text}" for note in notes)
+def validate_assignments(
+    assignments: dict[str, dict[str, Any]],
+    category_by_id: dict[str, dict[str, Any]],
+    collection_by_id: dict[str, dict[str, Any]],
+    known_source_paths: set[str],
+    deleted_paths: set[str],
+) -> None:
+    for path, assignment in assignments.items():
+        category_id = assignment.get("category_id")
+        if category_id not in category_by_id:
+            raise PlanError(f"assignment for {path} references unknown category_id: {category_id}")
+        for secondary in assignment.get("secondary_category_ids", []):
+            if secondary not in category_by_id:
+                raise PlanError(f"assignment for {path} references unknown secondary_category_id: {secondary}")
+        collection_id = assignment.get("collection_id")
+        if collection_id and collection_id not in collection_by_id:
+            raise PlanError(f"assignment for {path} references unknown collection_id: {collection_id}")
+        for related in assignment.get("related_paths", []):
+            if related in deleted_paths or related not in known_source_paths:
+                raise PlanError(f"assignment for {path} references unknown related_path: {related}")
 
 
-def safe_segment(value: str) -> str:
-    normalized = unicodedata.normalize("NFKD", value)
-    value = re.sub(r"[^\w .-]+", "-", normalized, flags=re.UNICODE)
-    value = re.sub(r"\s+", " ", value)
-    value = re.sub(r"-+", "-", value).strip(" .-")
-    return (value[:80] or "Untitled")
+def validate_plan(root: Path, plan: dict[str, Any], command: str, move_root: str, scan: ScanResult) -> PlanContext:
+    if plan.get("plan_version") != PLAN_VERSION:
+        raise PlanError(f"plan_version must be {PLAN_VERSION}")
+    scope = plan.get("scope")
+    if not isinstance(scope, dict):
+        raise PlanError("plan.scope is required")
+    for key in ("changed_paths", "deleted_paths", "affected_paths"):
+        if key not in scope or not isinstance(scope[key], list):
+            raise PlanError(f"scope.{key} must be an array")
+    changed_paths = {safe_source_path(item) for item in scope["changed_paths"]}
+    deleted_paths = {safe_source_path(item) for item in scope["deleted_paths"]}
+    affected_paths = {safe_source_path(item) for item in scope["affected_paths"]}
+    full_rebuild = bool(scope.get("full_rebuild", False))
+    taxonomy_changed = bool(scope.get("taxonomy_changed", False))
+
+    expected_changed = {
+        path for path, status in scan.statuses.items() if status in {"new", "modified", "moved_candidate"}
+    }
+    expected_deleted = set(scan.payload.get("changes", {}).get("deleted", []))
+    if not changed_paths and not deleted_paths and not taxonomy_changed and not (plan.get("files") or {}):
+        if expected_changed or expected_deleted:
+            raise PlanError("no-op plan is invalid because scan reported changed or deleted files")
+        home = plan.get("home") if isinstance(plan.get("home"), dict) else {"path": "Home.md", "title": "Home", "body": ""}
+        return PlanContext(
+            plan=plan,
+            state=scan.previous_state,
+            scan=scan,
+            scope=scope,
+            home=home,
+            labels=normalize_labels(plan),
+            categories=[],
+            category_by_id={},
+            collections=[],
+            collection_by_id={},
+            assignments=dict(scan.previous_state.get("assignments") or {}),
+            deleted_paths=deleted_paths,
+            touched_source_paths=set(),
+        )
+
+    unexpected_changed = changed_paths - expected_changed
+    unexpected_deleted = deleted_paths - expected_deleted
+    missing_changed = expected_changed - changed_paths
+    missing_deleted = expected_deleted - deleted_paths
+    if unexpected_changed:
+        raise PlanError(f"scope.changed_paths contains unchanged or unknown paths: {sorted(unexpected_changed)}")
+    if unexpected_deleted:
+        raise PlanError(f"scope.deleted_paths contains paths not reported deleted by scan: {sorted(unexpected_deleted)}")
+    if missing_changed:
+        raise PlanError(f"scope.changed_paths missing scan changes: {sorted(missing_changed)}")
+    if missing_deleted:
+        raise PlanError(f"scope.deleted_paths missing scan deletes: {sorted(missing_deleted)}")
+
+    home = plan.get("home")
+    if not isinstance(home, dict):
+        raise PlanError("plan.home is required")
+    home = {
+        "path": safe_rel_path(home.get("path") or "Home.md", require_md=True),
+        "title": str(home.get("title") or "Home"),
+        "body": str(home.get("body") or ""),
+    }
+
+    categories, category_by_id, collections, collection_by_id = validate_taxonomy(plan)
+    labels = normalize_labels(plan)
+    known_source_paths = set(scan.current_paths) | set(scan.previous_state.get("assignments", {})) | set(plan.get("files") or {})
+    known_source_paths -= deleted_paths
+    assignments = merge_assignments(
+        scan.previous_state,
+        plan,
+        category_by_id,
+        collection_by_id,
+        known_source_paths,
+        deleted_paths,
+    )
+    validate_assignments(assignments, category_by_id, collection_by_id, known_source_paths, deleted_paths)
+
+    raw_files = plan.get("files") or {}
+    allowed = changed_paths | affected_paths
+    for path in raw_files:
+        source = safe_source_path(path)
+        if source not in scan.current_paths:
+            raise PlanError(f"plan.files path does not exist in current vault: {source}")
+        status = scan.statuses.get(source, "unknown")
+        if status == "unchanged" and not full_rebuild and source not in allowed:
+            raise PlanError(f"unchanged file is not in affected_paths/full_rebuild: {source}")
+
+    for affected in affected_paths:
+        if affected not in scan.current_paths and affected not in assignments:
+            raise PlanError(f"unknown affected_path: {affected}")
+
+    validate_merge_actions(plan, known_source_paths, deleted_paths)
+    if command == "reorg":
+        validate_destinations(root, scan, raw_files, category_by_id, move_root, full_rebuild, allowed)
+
+    touched = set(raw_files) | affected_paths
+    if full_rebuild:
+        touched |= set(assignments)
+    for path, assignment in (scan.previous_state.get("assignments") or {}).items():
+        if any(related in deleted_paths for related in assignment.get("related_paths", [])):
+            touched.add(path)
+
+    return PlanContext(
+        plan=plan,
+        state=scan.previous_state,
+        scan=scan,
+        scope=scope,
+        home=home,
+        labels=labels,
+        categories=categories,
+        category_by_id=category_by_id,
+        collections=collections,
+        collection_by_id=collection_by_id,
+        assignments=assignments,
+        deleted_paths=deleted_paths,
+        touched_source_paths={path for path in touched if path in scan.current_paths or path in assignments},
+    )
 
 
-def plan_moves(notes: list[Note], theme_by_id: dict[str, dict[str, Any]], move_root: str) -> dict[str, str]:
-    used: dict[str, str] = {}
-    move_map: dict[str, str] = {}
-    root = Path(move_root)
-    for note in notes:
-        theme = theme_by_id[note.primary]
-        ext = Path(note.rel).suffix or ".md"
-        name = Path(note.rel).stem
-        directory = root / safe_segment(theme["title"])
-        candidate = str(directory / f"{safe_segment(name)}{ext}")
-        if move_root in {"", "."}:
-            candidate = str(Path(safe_segment(theme["title"])) / f"{safe_segment(name)}{ext}")
-        candidate = candidate.replace(os.sep, "/")
-        if candidate == note.rel:
-            move_map[note.rel] = note.rel
-            used[candidate] = note.rel
+def validate_merge_actions(plan: dict[str, Any], known_source_paths: set[str], deleted_paths: set[str]) -> None:
+    raw_actions = plan.get("merge_actions") or []
+    if not isinstance(raw_actions, list):
+        raise PlanError("merge_actions must be an array")
+    for action in raw_actions:
+        if not isinstance(action, dict):
+            raise PlanError("merge action must be an object")
+        safe_rel_path(action.get("target_path"), require_md=True)
+        mode = action.get("mode", "link_summary")
+        if mode not in {"link_summary"}:
+            raise PlanError(f"unsupported merge mode: {mode}")
+        source_paths = action.get("source_paths")
+        if not isinstance(source_paths, list) or not source_paths:
+            raise PlanError("merge action source_paths must be a non-empty array")
+        for source in source_paths:
+            rel = safe_source_path(source)
+            if rel in deleted_paths or rel not in known_source_paths:
+                raise PlanError(f"unknown merge source_path: {rel}")
+
+
+def planned_destination(source: str, assignment: dict[str, Any], category_by_id: dict[str, dict[str, Any]], move_root: str) -> str:
+    category = category_by_id[assignment["category_id"]]
+    destination_name = safe_destination_name(assignment.get("destination_name"), source)
+    category_dir = category["destination_dir"]
+    if move_root in {"", "."}:
+        dest = PurePosixPath(category_dir) / destination_name
+    else:
+        root_dir = safe_dir_path(move_root)
+        dest = PurePosixPath(root_dir) / category_dir / destination_name
+    return dest.as_posix()
+
+
+def validate_destinations(
+    root: Path,
+    scan: ScanResult,
+    raw_files: dict[str, Any],
+    category_by_id: dict[str, dict[str, Any]],
+    move_root: str,
+    full_rebuild: bool,
+    allowed_paths: set[str],
+) -> None:
+    move_sources: set[str] = set()
+    destinations: dict[str, str] = {}
+    current_paths = set(scan.current_paths)
+    for source, raw in raw_files.items():
+        rel = safe_source_path(source)
+        if rel not in current_paths:
             continue
-        if candidate in used and used[candidate] != note.rel:
-            parent_hint = safe_segment(str(Path(note.rel).parent).replace("/", " "))
-            candidate = str(directory / f"{safe_segment(name)} - {parent_hint}{ext}").replace(os.sep, "/")
-        base = candidate[: -len(ext)]
-        counter = 2
-        while candidate in used and used[candidate] != note.rel:
-            candidate = f"{base} {counter}{ext}"
-            counter += 1
-        used[candidate] = note.rel
-        move_map[note.rel] = candidate
-    return move_map
-
-
-def rewrite_moved_links(text: str, move_map: dict[str, str]) -> str:
-    next_text = text
-    for old_rel, new_rel in move_map.items():
-        if old_rel == new_rel:
+        status = scan.statuses.get(rel, "unknown")
+        wants_move = status != "unchanged" or full_rebuild or (rel in allowed_paths and bool(raw.get("move", False)))
+        if status == "unchanged" and bool(raw.get("move", False)) and not full_rebuild and rel not in allowed_paths:
+            raise PlanError(f"unchanged file move requires affected_paths/full_rebuild: {rel}")
+        if not wants_move:
             continue
-        old_target = re.escape(without_ext(old_rel))
-        new_target = without_ext(new_rel)
-        next_text = re.sub(rf"\[\[{old_target}(?=[\]|#])", f"[[{new_target}", next_text)
-        next_text = re.sub(rf"\]\({re.escape(old_rel)}(?=[)#])", f"]({new_rel}", next_text)
-    return next_text
+        category_id = safe_id(raw.get("category_id"), "file.category_id")
+        if category_id not in category_by_id:
+            raise PlanError(f"unknown category_id for destination: {category_id}")
+        assignment = {
+            "category_id": category_id,
+            "destination_name": safe_destination_name(raw.get("destination_name"), rel),
+        }
+        dest = planned_destination(rel, assignment, category_by_id, move_root)
+        if dest in destinations and destinations[dest] != rel:
+            raise PlanError(f"destination collision: {dest}")
+        if dest in current_paths and dest != rel and dest not in raw_files:
+            raise PlanError(f"destination already exists: {dest}")
+        if dest.split("/", 1)[0] in {".git", ".obsidian", ".trash", "node_modules", ".note-mentat", "Indexes", "Collections"}:
+            raise PlanError(f"unsafe destination: {dest}")
+        destinations[dest] = rel
+        move_sources.add(rel)
 
 
-def generated_link_stats(root: Path, config: dict[str, Any], labels: dict[str, str]) -> tuple[int, int, list[dict[str, str]]]:
-    files = walk_md(root, EXCLUDE_VALIDATION_DIRS)
-    existing_no_ext = {str(path.relative_to(root)).replace(os.sep, "/")[:-3] for path in files}
-    existing_base = {path.stem for path in files}
-    existing_no_ext.add(without_ext(config["home"]))
-    existing_base.add(base_title(config["home"]))
-    existing_no_ext.add(without_ext(labels["fragment_overview_file"]))
-    existing_base.add(base_title(labels["fragment_overview_file"]))
-    for theme in config["themes"]:
-        existing_no_ext.add(without_ext(theme["file"]))
-        existing_base.add(base_title(theme["file"]))
-        existing_no_ext.add(without_ext(theme["aggregate"]))
-        existing_base.add(base_title(theme["aggregate"]))
-
-    generated_links = 0
-    markdown_with_no_wiki = 0
-    broken: list[dict[str, str]] = []
-    for absolute in files:
-        rel = str(absolute.relative_to(root)).replace(os.sep, "/")
-        text = read_text(absolute)
-        links = [match.group(1).strip() for match in re.finditer(r"\[\[([^\]|#]+)(?:#[^\]|]+)?(?:\|[^\]]+)?\]\]", text)]
-        if not links:
-            markdown_with_no_wiki += 1
-        for target in links:
-            if target == without_ext(config["home"]) or target.startswith("Indexes/") or target.startswith("Collections/"):
-                generated_links += 1
-                exists = target in existing_no_ext if "/" in target else target in existing_base
-                if not exists:
-                    broken.append({"rel": rel, "target": target})
-    return generated_links, markdown_with_no_wiki, broken
+def assignments_after_moves(assignments: dict[str, dict[str, Any]], move_map: dict[str, str]) -> dict[str, dict[str, Any]]:
+    moved: dict[str, dict[str, Any]] = {}
+    for path, assignment in assignments.items():
+        next_path = move_map.get(path, path)
+        next_assignment = dict(assignment)
+        next_assignment["related_paths"] = sorted({move_map.get(rel, rel) for rel in assignment.get("related_paths", [])})
+        moved[next_path] = next_assignment
+    return moved
 
 
-def build_related_block(
-    note: Note,
-    theme_by_id: dict[str, dict[str, Any]],
-    config: dict[str, Any],
-    labels: dict[str, str],
-    nearby: dict[str, list[str]],
-) -> str:
-    theme = theme_by_id[note.primary]
+def collection_links_for_category(collections: list[dict[str, Any]], category_id: str) -> list[str]:
+    return [collection["path"] for collection in collections if category_id in collection.get("category_ids", [])]
+
+
+def render_home(ctx: PlanContext, assignments: dict[str, dict[str, Any]]) -> str:
+    labels = ctx.labels
+    category_lines = [
+        f"- {wiki_link(category['index_path'], category['title'])}: {category['description']}"
+        for category in ctx.categories
+    ] or [f"- {labels['none']}"]
+    collection_lines = [
+        f"- {wiki_link(collection['path'], collection['title'])}: {collection['description']}"
+        for collection in ctx.collections
+    ] or [f"- {labels['none']}"]
+    fragments = sum(1 for item in assignments.values() if item.get("is_fragment"))
+    body = ctx.home["body"].strip()
+    return f"""# {ctx.home['title']}
+
+{body}
+
+## {labels['categories']}
+
+{chr(10).join(category_lines)}
+
+## {labels['collections']}
+
+{chr(10).join(collection_lines)}
+
+## {labels['coverage']}
+
+- {labels['source_notes']}: {len(assignments)}
+- {labels['categories']}: {len(ctx.categories)}
+- {labels['fragments']}: {fragments}
+"""
+
+
+def render_category_index(ctx: PlanContext, category: dict[str, Any], assignments: dict[str, dict[str, Any]]) -> str:
+    labels = ctx.labels
+    grouped = [
+        (path, assignment)
+        for path, assignment in assignments.items()
+        if assignment.get("category_id") == category["id"]
+        or category["id"] in assignment.get("secondary_category_ids", [])
+    ]
+    grouped.sort(key=lambda item: item[0])
+    notes = [
+        f"- {wiki_link(path)}: {assignment.get('snippet') or base_title(path)}"
+        for path, assignment in grouped
+        if not assignment.get("is_fragment")
+    ] or [f"- {labels['none']}"]
+    fragments = [
+        f"- {wiki_link(path)}: {assignment.get('snippet') or base_title(path)}"
+        for path, assignment in grouped
+        if assignment.get("is_fragment")
+    ] or [f"- {labels['none']}"]
+    related = [
+        f"- {wiki_link(ctx.category_by_id[item]['index_path'], ctx.category_by_id[item]['title'])}"
+        for item in category.get("related_category_ids", [])
+        if item in ctx.category_by_id
+    ] or [f"- {labels['none']}"]
+    collection_paths = collection_links_for_category(ctx.collections, category["id"])
+    collection_lines = [f"- {wiki_link(path)}" for path in collection_paths] or [f"- {labels['none']}"]
+    include_rules = [f"- {rule}" for rule in category.get("include_rules", [])] or [f"- {labels['none']}"]
+    exclude_rules = [f"- {rule}" for rule in category.get("exclude_rules", [])] or [f"- {labels['none']}"]
+    return f"""# {category['title']}
+
+> {category['description']}
+
+- {labels['home']}: {wiki_link(ctx.home['path'], ctx.home['title'])}
+- {labels['source_notes']}: {len(grouped)}
+
+## {labels['collections']}
+
+{chr(10).join(collection_lines)}
+
+## {labels['notes']}
+
+{chr(10).join(notes)}
+
+## {labels['fragments']}
+
+{chr(10).join(fragments)}
+
+## {labels['related_categories']}
+
+{chr(10).join(related)}
+
+## {labels['rules']}
+
+### {labels['include_rules']}
+
+{chr(10).join(include_rules)}
+
+### {labels['exclude_rules']}
+
+{chr(10).join(exclude_rules)}
+"""
+
+
+def render_collection(ctx: PlanContext, collection: dict[str, Any], assignments: dict[str, dict[str, Any]]) -> str:
+    labels = ctx.labels
+    group = [
+        (path, assignment)
+        for path, assignment in assignments.items()
+        if assignment.get("is_fragment") and assignment.get("collection_id") == collection["id"]
+    ]
+    group.sort(key=lambda item: item[0])
+    categories = [
+        f"- {wiki_link(ctx.category_by_id[item]['index_path'], ctx.category_by_id[item]['title'])}"
+        for item in collection.get("category_ids", [])
+        if item in ctx.category_by_id
+    ] or [f"- {labels['none']}"]
+    if group:
+        fragments = []
+        for path, assignment in group:
+            category = ctx.category_by_id[assignment["category_id"]]
+            snippet = assignment.get("snippet") or base_title(path)
+            fragments.append(
+                f"""### {wiki_link(path)}
+
+{snippet}
+
+- {labels['index']}: {wiki_link(category['index_path'], category['title'])}
+"""
+            )
+        fragment_body = "\n".join(fragments).rstrip()
+    else:
+        fragment_body = labels["none"]
+    return f"""# {collection['title']}
+
+> {collection['description']}
+
+- {labels['home']}: {wiki_link(ctx.home['path'], ctx.home['title'])}
+- {labels['fragments']}: {len(group)}
+
+## {labels['categories']}
+
+{chr(10).join(categories)}
+
+## {labels['collected_fragments']}
+
+{fragment_body}
+"""
+
+
+def render_related_block(ctx: PlanContext, path: str, assignment: dict[str, Any]) -> str:
+    labels = ctx.labels
+    category = ctx.category_by_id[assignment["category_id"]]
     lines = [
-        f"- {labels['home']}: {wiki_link(config['home'], labels['home'])}",
-        f"- {labels['index']}: {wiki_link(theme['file'], theme['title'])}",
+        f"- {labels['home']}: {wiki_link(ctx.home['path'], ctx.home['title'])}",
+        f"- {labels['index']}: {wiki_link(category['index_path'], category['title'])}",
     ]
-    secondaries = [
-        wiki_link(theme_by_id[item]["file"], theme_by_id[item]["title"])
-        for item in note.secondary
-        if item in theme_by_id
+    secondary = [
+        wiki_link(ctx.category_by_id[item]["index_path"], ctx.category_by_id[item]["title"])
+        for item in assignment.get("secondary_category_ids", [])
+        if item in ctx.category_by_id
     ]
-    if secondaries:
-        lines.append(f"- {labels['related_index_line']}: {', '.join(secondaries)}")
-    if note.short:
-        lines.append(f"- {labels['collection']}: {wiki_link(theme['aggregate'], base_title(theme['aggregate']))}")
-    close = nearby.get(note.rel, [])
-    if close:
-        lines.append(f"- {labels['nearby']}: {', '.join(wiki_link(rel) for rel in close)}")
-    return f"""## {labels['related']}
+    if secondary:
+        lines.append(f"- {labels['secondary_indexes']}: {', '.join(secondary)}")
+    collection_id = assignment.get("collection_id")
+    if assignment.get("is_fragment") and collection_id in ctx.collection_by_id:
+        collection = ctx.collection_by_id[collection_id]
+        lines.append(f"- {labels['collection']}: {wiki_link(collection['path'], collection['title'])}")
+    related = [wiki_link(rel) for rel in assignment.get("related_paths", []) if rel != path]
+    if related:
+        lines.append(f"- {labels['related_notes']}: {', '.join(related)}")
+    return f"""## {labels['related_heading']}
 
 {MARK_START}
 {chr(10).join(lines)}
@@ -910,172 +1206,331 @@ def build_related_block(
 """
 
 
-def build_outputs(
+def note_with_related(raw_text: str, related_block: str) -> str:
+    body = strip_generated_blocks(raw_text).rstrip()
+    if not body:
+        return related_block
+    return f"{body}\n\n{related_block}"
+
+
+def render_generated_pages(ctx: PlanContext, assignments: dict[str, dict[str, Any]], apply: bool, changed: list[str]) -> None:
+    write_text_if_changed(ctx_root(ctx), ctx.home["path"], render_home(ctx, assignments), apply, changed)
+    for category in ctx.categories:
+        write_text_if_changed(ctx_root(ctx), category["index_path"], render_category_index(ctx, category, assignments), apply, changed)
+    for collection in ctx.collections:
+        write_text_if_changed(ctx_root(ctx), collection["path"], render_collection(ctx, collection, assignments), apply, changed)
+
+
+def ctx_root(ctx: PlanContext) -> Path:
+    return Path(ctx.scan.payload["root"])
+
+
+def apply_related_blocks(
     root: Path,
-    notes: list[Note],
-    config: dict[str, Any],
-    theme_by_id: dict[str, dict[str, Any]],
-    labels: dict[str, str],
+    ctx: PlanContext,
+    assignments: dict[str, dict[str, Any]],
     apply: bool,
     changed: list[str],
+    move_map: dict[str, str] | None = None,
 ) -> None:
-    notes_by_theme: dict[str, list[Note]] = {theme["id"]: [] for theme in config["themes"]}
-    for note in notes:
-        notes_by_theme.setdefault(note.primary, []).append(note)
-    for group in notes_by_theme.values():
-        group.sort(key=lambda note: note.rel)
+    move_map = move_map or {}
+    touched = {move_map.get(path, path) for path in ctx.touched_source_paths}
+    for path in sorted(touched):
+        assignment = assignments.get(path)
+        if not assignment:
+            continue
+        absolute = root / path
+        original_path = next((old for old, new in move_map.items() if new == path), path)
+        original_absolute = root / original_path
+        if not original_absolute.exists() and not absolute.exists():
+            continue
+        raw = read_text(original_absolute if original_absolute.exists() else absolute)
+        raw = rewrite_moved_links(raw, move_map)
+        next_text = note_with_related(raw, render_related_block(ctx, path, assignment))
+        previous = read_text(absolute) if absolute.exists() else None
+        if previous != next_text:
+            changed.append(path)
+            if apply:
+                absolute.parent.mkdir(parents=True, exist_ok=True)
+                absolute.write_text(next_text.rstrip("\n") + "\n", encoding="utf-8")
+        if apply and original_path != path and original_absolute.exists():
+            original_absolute.unlink()
 
-    for theme in config["themes"]:
-        group = notes_by_theme.get(theme["id"], [])
-        long_notes = [note for note in group if not note.short]
-        short_notes = [note for note in group if note.short]
-        related = "\n".join(
-            f"- {wiki_link(theme_by_id[item]['file'], theme_by_id[item]['title'])}"
-            for item in theme.get("related", [])
-            if item in theme_by_id
-        ) or f"- {labels['none']}"
-        content = f"""# {theme['title']}
 
-> {theme['description']}
+def render_merge_actions(root: Path, ctx: PlanContext, assignments: dict[str, dict[str, Any]], apply: bool, changed: list[str]) -> None:
+    for action in ctx.plan.get("merge_actions") or []:
+        target = safe_rel_path(action["target_path"], require_md=True)
+        source_paths = [safe_source_path(path) for path in action["source_paths"]]
+        lines = []
+        for source in source_paths:
+            assignment = assignments.get(source, {})
+            snippet = assignment.get("snippet") or base_title(source)
+            lines.append(f"- {wiki_link(source)}: {snippet}")
+        block = f"""{MERGE_START}
+## {ctx.labels['merge_sources']}
 
-- {labels['home']}: {wiki_link(config['home'], labels['home'])}
-- {labels['fragment_collection']}: {wiki_link(theme['aggregate'], base_title(theme['aggregate']))}
-- {labels['notes']}: {len(group)}
-
-## {labels['main_notes']}
-
-{section_list(long_notes, labels)}
-
-## {labels['fragments']}
-
-{section_list(short_notes, labels)}
-
-## {labels['related_indexes']}
-
-{related}
+{chr(10).join(lines)}
+{MERGE_END}
 """
-        write_text_if_changed(root, theme["file"], content, apply, changed)
-
-    aggregate_files: dict[str, list[Note]] = {}
-    for theme in config["themes"]:
-        aggregate_files.setdefault(theme["aggregate"], [])
-    for note in notes:
-        if note.short:
-            aggregate_files[theme_by_id[note.primary]["aggregate"]].append(note)
-
-    for aggregate, group in aggregate_files.items():
-        group.sort(key=lambda note: note.rel)
-        owner_themes = [theme for theme in config["themes"] if theme["aggregate"] == aggregate]
-        theme_links = "\n".join(f"- {wiki_link(theme['file'], theme['title'])}" for theme in owner_themes) or f"- {labels['none']}"
-        if group:
-            body = "\n".join(
-                f"""### {wiki_link(note.rel)}
-
-{note.snippet_text}
-
-- {labels['index']}: {wiki_link(theme_by_id[note.primary]['file'], theme_by_id[note.primary]['title'])}
-"""
-                for note in group
-            )
+        absolute = root / target
+        if absolute.exists():
+            raw = read_text(absolute)
+            if GENERATED_MERGE_RE.search(raw):
+                next_text = GENERATED_MERGE_RE.sub("\n" + block + "\n", raw).rstrip("\n") + "\n"
+            else:
+                next_text = raw.rstrip("\n") + "\n\n" + block
         else:
-            body = f"{labels['none']}\n"
-        content = f"""# {base_title(aggregate)}
-
-> {labels['short_collection_quote']}
-
-- {labels['home']}: {wiki_link(config['home'], labels['home'])}
-- {labels['fragments']}: {len(group)}
-
-## {labels['indexes']}
-
-{theme_links}
-
-## {labels['collected_fragments']}
-
-{body}
-"""
-        write_text_if_changed(root, aggregate, content, apply, changed)
-
-    aggregate_links = "\n".join(f"- {wiki_link(file, base_title(file))}" for file in aggregate_files)
-    write_text_if_changed(
-        root,
-        labels["fragment_overview_file"],
-        f"""# {labels['fragment_overview']}
-
-> {labels['fragment_overview_quote']}
-
-- {labels['home']}: {wiki_link(config['home'], labels['home'])}
-- {labels['fragment_notes']}: {sum(1 for note in notes if note.short)}
-
-## {labels['collections']}
-
-{aggregate_links}
-
-## {labels['promotion_rule']}
-
-- {labels['promotion_expand']}
-- {labels['promotion_keep']}
-- {labels['promotion_sensitive']}
-""",
-        apply,
-        changed,
-    )
-
-    theme_links = "\n".join(f"- {wiki_link(theme['file'], theme['title'])}: {theme['description']}" for theme in config["themes"])
-    write_text_if_changed(
-        root,
-        config["home"],
-        f"""# {labels['home_title']}
-
-> {labels['home_quote']}
-
-{labels['home_body']}
-
-## {labels['content_map']}
-
-{theme_links}
-
-## {labels['fragment_collections']}
-
-- {wiki_link(labels['fragment_overview_file'], labels['fragment_overview'])}
-{aggregate_links}
-
-## {labels['organization_rules']}
-
-- {labels['rule_new']}
-- {labels['rule_short']}
-- {labels['rule_mature']}
-- {labels['rule_sensitive']}
-
-## {labels['coverage']}
-
-- {labels['source_markdown_files']}: {len(notes)}
-- {labels['topic_indexes']}: {len(config['themes'])}
-- {labels['short_fragments']}: {sum(1 for note in notes if note.short)}
-""",
-        apply,
-        changed,
-    )
+            next_text = f"# {base_title(target)}\n\n{block}"
+        write_text_if_changed(root, target, next_text, apply, changed)
 
 
-def main() -> int:
-    args = parse_args()
-    command = {"rebuild": "index", "reorganize": "reorg", "setup": "schedule"}.get(args.command, args.command)
-    if not args.root:
-        print("Missing vault root.", file=sys.stderr)
-        return 2
-    root = Path(args.root).resolve()
-    if command == "schedule":
-        print(json.dumps({
-            "mode": "schedule",
-            "root": str(root),
-            "requiresScheduler": True,
-            "action": "Use $note-mentat-schedule to set up, inspect, stop, or cancel scheduled indexing. For creation, ask the user to confirm schedule, cadence, and timezone before creating anything.",
-            "recommendedPrompt": f"Use $note-mentat-schedule to set up scheduled indexing for {root}. Scheduled runs should use $note-mentat-index, apply changes, validate generated wiki links, and report the summary.",
-        }, ensure_ascii=False, indent=2))
+def rewrite_moved_links(text: str, move_map: dict[str, str]) -> str:
+    if not move_map:
+        return text
+
+    def wiki_repl(match: re.Match[str]) -> str:
+        raw = match.group(1)
+        parts = raw.split("|", 1)
+        target = strip_anchor(parts[0].strip())
+        suffix = ""
+        if "#" in parts[0]:
+            suffix = "#" + parts[0].split("#", 1)[1]
+        normalized = target[:-3] if target.endswith(".md") else target
+        replacement = None
+        for old, new in move_map.items():
+            old_no_ext = without_ext(old)
+            if normalized == old_no_ext:
+                replacement = without_ext(new)
+                break
+        if replacement is None:
+            return match.group(0)
+        next_target = replacement + suffix
+        if len(parts) == 2:
+            return f"[[{next_target}|{parts[1]}]]"
+        return f"[[{next_target}]]"
+
+    def markdown_repl(match: re.Match[str]) -> str:
+        label = match.group(1)
+        target = decode_link_target(strip_anchor(match.group(2)))
+        anchor = ""
+        if "#" in match.group(2):
+            anchor = "#" + match.group(2).split("#", 1)[1]
+        for old, new in move_map.items():
+            if target == old:
+                return f"[{label}]({new}{anchor})"
+        return match.group(0)
+
+    text = re.sub(r"\[\[([^\]]+)\]\]", wiki_repl, text)
+    return re.sub(r"(?<!!)\[([^\]]+)\]\(([^)\s]+\.md(?:#[^)]+)?)\)", markdown_repl, text)
+
+
+def rewrite_all_moved_links(root: Path, move_map: dict[str, str], apply: bool, changed: list[str]) -> None:
+    if not move_map:
+        return
+    for absolute in walk_md(root, EXCLUDE_VALIDATION_DIRS):
+        rel = rel_to_root(absolute, root)
+        if rel in move_map and move_map[rel] != rel:
+            continue
+        raw = read_text(absolute)
+        next_text = rewrite_moved_links(raw, move_map)
+        if next_text != raw:
+            changed.append(rel)
+            if apply:
+                absolute.write_text(next_text, encoding="utf-8")
+
+
+def build_move_map(ctx: PlanContext, move_root: str) -> dict[str, str]:
+    raw_files = ctx.plan.get("files") or {}
+    full_rebuild = bool(ctx.scope.get("full_rebuild", False))
+    affected = set(ctx.scope.get("affected_paths", []))
+    move_map: dict[str, str] = {}
+    for path, raw in raw_files.items():
+        source = safe_source_path(path)
+        if source not in ctx.scan.current_paths:
+            continue
+        status = ctx.scan.statuses.get(source, "unknown")
+        wants_move = status != "unchanged" or full_rebuild or (source in affected and bool(raw.get("move", False)))
+        if not wants_move:
+            continue
+        assignment = ctx.assignments[source]
+        destination = planned_destination(source, assignment, ctx.category_by_id, move_root)
+        move_map[source] = destination
+    return move_map
+
+
+def cleanup_empty_dirs(root: Path, apply: bool) -> list[str]:
+    removed: list[str] = []
+    if not apply:
+        return removed
+    for current, dirs, files in os.walk(root, topdown=False):
+        path = Path(current)
+        if path == root:
+            continue
+        rel = rel_to_root(path, root)
+        parts = set(PurePosixPath(rel).parts)
+        if parts & NEVER_REMOVE_DIRS:
+            continue
+        try:
+            path.rmdir()
+        except OSError:
+            continue
+        removed.append(rel)
+    return sorted(removed)
+
+
+def cleanup_broken_links(root: Path, apply: bool, changed: list[str]) -> list[dict[str, str]]:
+    files = walk_md(root, EXCLUDE_VALIDATION_DIRS)
+    existing_paths = {rel_to_root(path, root) for path in files}
+    existing_no_ext, base_index = build_existing_indexes(existing_paths)
+    removed: list[dict[str, str]] = []
+
+    def wiki_visible(raw_target: str) -> str:
+        parts = raw_target.split("|", 1)
+        if len(parts) == 2 and parts[1].strip():
+            return parts[1].strip()
+        target = strip_anchor(parts[0].strip())
+        return base_title(target) or target
+
+    for absolute in files:
+        rel = rel_to_root(absolute, root)
+        raw = read_text(absolute)
+
+        def wiki_repl(match: re.Match[str]) -> str:
+            raw_target = match.group(1)
+            target = raw_target.split("|", 1)[0].strip()
+            if resolve_wiki_target(target, existing_paths, existing_no_ext, base_index):
+                return match.group(0)
+            visible = wiki_visible(raw_target)
+            removed.append({"file": rel, "target": target, "text": visible})
+            return visible
+
+        def md_repl(match: re.Match[str]) -> str:
+            label = match.group(1)
+            target = match.group(2)
+            if resolve_markdown_target(rel, target, existing_paths):
+                return match.group(0)
+            removed.append({"file": rel, "target": target, "text": label})
+            return label
+
+        next_text = re.sub(r"\[\[([^\]]+)\]\]", wiki_repl, raw)
+        next_text = re.sub(r"(?<!!)\[([^\]]+)\]\(([^)\s]+\.md(?:#[^)]+)?)\)", md_repl, next_text)
+        if next_text != raw:
+            changed.append(rel)
+            if apply:
+                absolute.write_text(next_text, encoding="utf-8")
+    return removed
+
+
+def save_state(
+    root: Path,
+    ctx: PlanContext,
+    assignments: dict[str, dict[str, Any]],
+    max_chars: int,
+    plan_digest: str,
+    apply: bool,
+) -> None:
+    if not apply:
+        return
+    current_files = {}
+    home_path = ctx.home.get("path", "Home.md")
+    current_paths = set()
+    for absolute in walk_source_md(root, home_path):
+        rel = rel_to_root(absolute, root)
+        current_paths.add(rel)
+        raw = read_bytes(absolute)
+        text = strip_generated_blocks(raw.decode("utf-8", errors="replace"))
+        stat = absolute.stat()
+        current_files[rel] = {
+            "mtime_ns": stat.st_mtime_ns,
+            "size": stat.st_size,
+            "sha256": sha256_bytes(raw),
+            "chars": len(text),
+            "nonempty": sum(1 for line in text.splitlines() if line.strip()),
+        }
+    clean_assignments = {
+        path: assignment
+        for path, assignment in assignments.items()
+        if path in current_paths
+    }
+    payload = {
+        "version": STATE_VERSION,
+        "root": str(root),
+        "updatedAt": now_iso(),
+        "maxChars": max_chars,
+        "planHash": plan_digest,
+        "home": ctx.home,
+        "labels": ctx.labels,
+        "taxonomy": {"categories": ctx.categories, "collections": ctx.collections},
+        "assignments": clean_assignments,
+        "files": current_files,
+    }
+    write_json(state_path(root), payload)
+
+
+def command_scan(args: argparse.Namespace, root: Path) -> int:
+    scan = build_scan(root, args.max_chars, args.taxonomy_review, args.no_cache)
+    output = args.output
+    if output:
+        out_path = Path(output)
+        if not out_path.is_absolute():
+            out_path = root / out_path
+        write_json(out_path, scan.payload)
+    print(json.dumps(scan.payload, ensure_ascii=False, indent=2, sort_keys=True))
+    return 0
+
+
+def no_op_summary(command: str, root: Path, plan: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "mode": "no-op",
+        "command": command,
+        "root": str(root),
+        "reason": "plan has no files, no deletes, and taxonomy_changed is false",
+        "planHash": plan_hash(plan),
+        "changedFiles": [],
+        "changedFileCount": 0,
+        "movedFiles": [],
+        "movedFileCount": 0,
+        "removedLinks": [],
+        "removedDirs": [],
+    }
+
+
+def command_index(args: argparse.Namespace, root: Path) -> int:
+    if not args.plan_file:
+        raise PlanError("index requires --plan-file")
+    scan = build_scan(root, args.max_chars, False, args.no_cache)
+    plan = load_plan(resolve_vault_path(root, args.plan_file))
+    ctx = validate_plan(root, plan, "index", args.move_root, scan)
+    if not (plan.get("files") or {}) and not ctx.deleted_paths and not ctx.scope.get("taxonomy_changed", False):
+        print(json.dumps(no_op_summary("index", root, plan), ensure_ascii=False, indent=2, sort_keys=True))
         return 0
 
-    if command == "reorg" and args.apply:
+    changed: list[str] = []
+    render_generated_pages(ctx, ctx.assignments, args.apply, changed)
+    apply_related_blocks(root, ctx, ctx.assignments, args.apply, changed)
+    render_merge_actions(root, ctx, ctx.assignments, args.apply, changed)
+    save_state(root, ctx, ctx.assignments, args.max_chars, plan_hash(plan), args.apply)
+    summary = {
+        "mode": "apply" if args.apply else "dry-run",
+        "command": "index",
+        "root": str(root),
+        "requiresPlan": False,
+        "sourceMarkdownFiles": len(ctx.assignments),
+        "categories": len(ctx.categories),
+        "collections": len(ctx.collections),
+        "deletedPaths": sorted(ctx.deleted_paths),
+        "changedFiles": sorted(set(changed)),
+        "changedFileCount": len(set(changed)),
+        "planHash": plan_hash(plan),
+    }
+    print(json.dumps(summary, ensure_ascii=False, indent=2, sort_keys=True))
+    return 0
+
+
+def command_reorg(args: argparse.Namespace, root: Path) -> int:
+    if not args.plan_file:
+        raise PlanError("reorg requires --plan-file")
+    if args.apply:
         git_state = reorg_git_state(root)
         if not git_state["clean"] and not args.confirm_reorg_risk:
             print(json.dumps({
@@ -1083,111 +1538,101 @@ def main() -> int:
                 "root": str(root),
                 "git": git_state,
                 "action": "Commit or back up the vault, or get explicit user acceptance, then rerun with --confirm-reorg-risk.",
-            }, ensure_ascii=False, indent=2), file=sys.stderr)
+            }, ensure_ascii=False, indent=2, sort_keys=True), file=sys.stderr)
             return 3
 
-    language = detect_language(root) if args.language == "auto" else args.language
-    labels = LABELS[language]
-    config = load_config(root, args.config, language)
-    cfg_hash = config_hash(config, args.max_chars, language)
-    cache = {"version": CACHE_VERSION, "notes": {}} if args.no_cache else load_cache(root)
-    cached_notes = cache.get("notes", {})
-    theme_by_id = {theme["id"]: theme for theme in config["themes"]}
-    source_files = [
-        path
-        for path in walk_md(root, EXCLUDE_SOURCE_DIRS)
-        if str(path.relative_to(root)).replace(os.sep, "/") != config["home"]
+    scan = build_scan(root, args.max_chars, False, args.no_cache)
+    plan = load_plan(resolve_vault_path(root, args.plan_file))
+    ctx = validate_plan(root, plan, "reorg", args.move_root, scan)
+    if not (plan.get("files") or {}) and not ctx.deleted_paths and not ctx.scope.get("taxonomy_changed", False):
+        print(json.dumps(no_op_summary("reorg", root, plan), ensure_ascii=False, indent=2, sort_keys=True))
+        return 0
+
+    move_map = build_move_map(ctx, args.move_root)
+    assignments = assignments_after_moves(ctx.assignments, move_map)
+    moved_files = [
+        {"from": source, "to": dest}
+        for source, dest in sorted(move_map.items())
+        if source != dest
     ]
+    moved_ctx = PlanContext(
+        plan=ctx.plan,
+        state=ctx.state,
+        scan=ctx.scan,
+        scope=ctx.scope,
+        home=ctx.home,
+        labels=ctx.labels,
+        categories=ctx.categories,
+        category_by_id=ctx.category_by_id,
+        collections=ctx.collections,
+        collection_by_id=ctx.collection_by_id,
+        assignments=assignments,
+        deleted_paths=ctx.deleted_paths,
+        touched_source_paths={move_map.get(path, path) for path in ctx.touched_source_paths},
+    )
 
-    notes: list[Note] = []
-    analyzed = 0
-    reused = 0
-    for absolute in source_files:
-        rel = str(absolute.relative_to(root)).replace(os.sep, "/")
-        stat = absolute.stat()
-        entry = cached_notes.get(rel)
-        if not args.no_cache and cache_entry_valid(entry, stat, cfg_hash):
-            notes.append(note_from_cache(rel, absolute, stat, entry))
-            reused += 1
-        else:
-            notes.append(analyze_note(absolute, rel, config["themes"], args.max_chars, labels))
-            analyzed += 1
+    changed: list[str] = []
+    render_generated_pages(moved_ctx, assignments, args.apply, changed)
+    apply_related_blocks(root, moved_ctx, assignments, args.apply, changed, move_map)
+    rewrite_all_moved_links(root, move_map, args.apply, changed)
+    render_merge_actions(root, moved_ctx, assignments, args.apply, changed)
+    removed_links = cleanup_broken_links(root, args.apply, changed) if args.apply else []
+    removed_dirs = cleanup_empty_dirs(root, args.apply)
+    save_state(root, moved_ctx, assignments, args.max_chars, plan_hash(plan), args.apply)
 
-    move_map: dict[str, str] = {note.rel: note.rel for note in notes}
-    moved_files: list[dict[str, str]] = []
-    if command == "reorg":
-        move_map = plan_moves(notes, theme_by_id, args.move_root)
-        for note in notes:
-            destination = move_map[note.original_rel]
-            if note.text is None:
-                note.text = strip_generated_block(read_text(note.original_absolute))
-            note.text = rewrite_moved_links(note.text, move_map)
-            note.rel = destination
-            note.absolute = root / destination
-            if note.original_rel != note.rel:
-                moved_files.append({"from": note.original_rel, "to": note.rel})
-
-    nearby = build_nearby(notes)
-    changed_files: list[str] = []
-    build_outputs(root, notes, config, theme_by_id, labels, args.apply, changed_files)
-
-    next_cache_notes: dict[str, Any] = {}
-    for note in notes:
-        related_block = build_related_block(note, theme_by_id, config, labels, nearby)
-        should_write_source = note.cached_related_block != related_block or note.text is not None or note.original_absolute != note.absolute
-        if should_write_source:
-            if note.text is None:
-                note.text = strip_generated_block(read_text(note.original_absolute))
-            sep = "" if not note.text else "\n" if note.text.endswith("\n") else "\n\n"
-            next_text = f"{note.text}{sep}{related_block}".rstrip("\n") + "\n"
-            previous = read_text(note.absolute) if note.absolute.exists() else None
-            if previous != next_text:
-                changed_files.append(note.rel)
-                if args.apply:
-                    note.absolute.parent.mkdir(parents=True, exist_ok=True)
-                    note.absolute.write_text(next_text, encoding="utf-8")
-            if args.apply and note.original_absolute != note.absolute and note.original_absolute.exists():
-                note.original_absolute.unlink()
-        note.mtime_ns = note.absolute.stat().st_mtime_ns if args.apply and note.absolute.exists() else note.mtime_ns
-        note.size = note.absolute.stat().st_size if args.apply and note.absolute.exists() else note.size
-        next_cache_notes[note.rel] = note_to_cache_entry(note, cfg_hash, related_block)
-
-    next_cache = {
-        "version": CACHE_VERSION,
-        "root": str(root),
-        "config_hash": cfg_hash,
-        "max_chars": args.max_chars,
-        "language": language,
-        "updated_at": int(time.time()),
-        "notes": next_cache_notes,
-    }
-    save_cache(root, next_cache, args.apply and not args.no_cache)
-
-    generated_links, no_wiki, broken_links = generated_link_stats(root, config, labels)
     summary = {
         "mode": "apply" if args.apply else "dry-run",
-        "command": command,
+        "command": "reorg",
         "root": str(root),
-        "sourceMarkdownFiles": len(notes),
-        "topicIndexes": len(config["themes"]),
-        "shortFragments": sum(1 for note in notes if note.short),
-        "language": language,
-        "cache": {
-            "enabled": not args.no_cache,
-            "reusedNotes": reused,
-            "analyzedNotes": analyzed,
-            "maxChars": args.max_chars,
-        },
-        "changedFiles": sorted(set(changed_files)),
-        "changedFileCount": len(set(changed_files)),
+        "sourceMarkdownFiles": len(assignments),
+        "categories": len(ctx.categories),
+        "collections": len(ctx.collections),
+        "deletedPaths": sorted(ctx.deleted_paths),
+        "changedFiles": sorted(set(changed)),
+        "changedFileCount": len(set(changed)),
         "movedFiles": moved_files,
         "movedFileCount": len(moved_files),
-        "generatedLinks": generated_links,
-        "markdownWithNoWikiLinks": no_wiki,
-        "brokenGeneratedLinks": broken_links,
+        "removedLinks": removed_links,
+        "removedLinkCount": len(removed_links),
+        "removedDirs": removed_dirs,
+        "removedDirCount": len(removed_dirs),
+        "planHash": plan_hash(plan),
     }
-    print(json.dumps(summary, ensure_ascii=False, indent=2))
+    print(json.dumps(summary, ensure_ascii=False, indent=2, sort_keys=True))
     return 0
+
+
+def command_schedule(root: Path) -> int:
+    print(json.dumps({
+        "mode": "schedule",
+        "root": str(root),
+        "requiresScheduler": True,
+        "action": "Use $note-mentat-schedule to set up, inspect, stop, or cancel scheduled indexing. Confirm schedule, cadence, and timezone before creating anything.",
+        "recommendedPrompt": f"Use $note-mentat-schedule to set up scheduled indexing for {root}. Scheduled runs should use $note-mentat-index, run scan, create an agent plan only when required, apply indexing, validate links, and report the summary.",
+    }, ensure_ascii=False, indent=2, sort_keys=True))
+    return 0
+
+
+def main() -> int:
+    args = parse_args()
+    command = args.command
+    if not args.root:
+        print("Missing vault root.", file=sys.stderr)
+        return 2
+    root = Path(args.root).resolve()
+    try:
+        if command == "scan":
+            return command_scan(args, root)
+        if command == "index":
+            return command_index(args, root)
+        if command == "reorg":
+            return command_reorg(args, root)
+        if command == "schedule":
+            return command_schedule(root)
+    except PlanError as exc:
+        print(json.dumps({"error": "plan_validation_failed", "details": str(exc)}, ensure_ascii=False, indent=2), file=sys.stderr)
+        return 2
+    return 2
 
 
 if __name__ == "__main__":
