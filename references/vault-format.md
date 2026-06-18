@@ -8,19 +8,25 @@ Python handles cheap deterministic work:
 
 - scanning Markdown files.
 - caching state in `.note-mentat/state.json`.
-- token and keyword candidate extraction.
-- headings, first line, link, backlink, fragment, sensitive, and similarity signals.
+- calling DeepSeek for changed note summaries and keywords through `llm-plan`.
+- headings, first line, link, backlink, fragment, and sensitive signals.
 - plan validation.
 - rendering generated Markdown from the plan.
-- moving files, rewriting moved links, cleaning broken links, and removing empty directories.
+- moving files, deleting merged source fragments, rewriting moved links, cleaning broken links, and removing empty directories.
 
-The LLM agent handles semantic work:
+DeepSeek handles changed-note semantic extraction:
+
+- one-sentence summary.
+- keywords.
+- suggested category.
+
+The LLM agent or `llm-plan` handles semantic planning:
 
 - output language and labels.
 - taxonomy, category names, descriptions, and boundary rules.
 - assigning files to categories and collections.
-- deciding related notes.
-- deciding fragments and merge candidates.
+- deciding related notes when needed.
+- deciding fragments from deterministic fragment signals and merge candidates.
 - deciding whether taxonomy should stay, split, merge, or expand.
 
 Principle: signals scale; LLM explains, names, and decides.
@@ -36,9 +42,9 @@ Note Mentat may create or refresh:
 - optional merge target pages from `merge_actions`.
 - `.note-mentat/inventory.json` from scan.
 - `.note-mentat/state.json` after apply.
-- `.note-mentat/plan.json` authored by the agent.
+- `.note-mentat/plan.json` authored by `llm-plan` or the agent.
 
-Do not treat `.note-mentat/` files as user content. Git-ignore `.note-mentat/`.
+Note Mentat now requires the vault to be inside a git work tree. `scan` uses git status for changed/deleted source Markdown, and `llm-plan` uses git diff for modified notes. Apply commands create a git commit by default.
 
 ## First Run
 
@@ -46,11 +52,10 @@ A vault is probably uninitialized when `.note-mentat/state.json` is missing and 
 
 First-run flow:
 
-1. Add `.note-mentat/` to `.gitignore` when the vault is a git repo.
-2. Recommend a git commit or backup before first apply.
-3. Run `scan`.
-4. Agent reads inventory and source notes, then writes a complete plan.
-5. Apply `index` or `reorg` with `--plan-file`.
+1. Add `.note-mentat/` to `.gitignore` when desired.
+2. Ensure the vault is a git repo.
+3. Run `llm-plan`.
+4. Apply `index` or `reorg` with `--plan-file`.
 
 This is not a dry-run requirement. `note-mentat-index` can apply directly after initialization flow.
 
@@ -121,7 +126,29 @@ Agent writes `.note-mentat/plan.json`.
       "source_paths": ["a.md", "b.md"],
       "mode": "link_summary"
     }
-  ]
+  ],
+  "fragment_merge_actions": [
+    {
+      "collection_id": "ai_fragments",
+      "target_path": "Collections/AI 碎片.md",
+      "source_paths": ["new.md"],
+      "delete_sources": true
+    }
+  ],
+  "llm_summaries": {
+    "<sha256>": {
+      "path": "new.md",
+      "sha256": "<sha256>",
+      "summary": "一句话摘要。",
+      "keywords": ["关键词"],
+      "suggested_category": {
+        "id": "ai_automation",
+        "title": "AI 与自动化",
+        "description": "AI 工具、Agent、自动化工作流。",
+        "is_existing": true
+      }
+    }
+  }
 }
 ```
 
@@ -182,6 +209,7 @@ Expected shape:
 - one section per assigned fragment.
 - snippet chosen by the agent.
 - category index link for each fragment.
+- one section per merged fragment with source path, SHA, keywords, summary, and copied original body.
 
 Sensitive snippets are an agent decision. If a note may be private, link only and use a safe snippet such as "Sensitive note: link only."
 
@@ -211,6 +239,17 @@ Supported mode in v1:
 
 - `link_summary`: add links to source notes and snippets; do not delete source notes.
 
+## Fragment Merge Actions
+
+`fragment_merge_actions` are applied by `reorg`, not `index`.
+
+- `collection_id`: collection that owns the merged fragments.
+- `target_path`: generated collection page path.
+- `source_paths`: source Markdown fragments to merge.
+- `delete_sources`: when `true`, delete source files after rendering the collection. Git tracks the deletion.
+
+Only same-collection fragments should be merged. Sensitive fragments must stay as source notes.
+
 ## Link Rules
 
 - Prefer Obsidian wiki links in generated pages and related blocks.
@@ -222,12 +261,24 @@ Supported mode in v1:
 
 ## Incremental Rules
 
-- No changed source files and no requested taxonomy review means no new plan.
+- No changed source files in git status and no requested taxonomy review means no new plan.
+- `llm-plan` calls DeepSeek only for changed files whose SHA is not already in `llm_summaries`; modified notes send git diff, new notes send full Markdown.
 - New files may be assigned and moved without reprocessing unchanged files.
 - Unchanged files may be edited only when included in `affected_paths` or `full_rebuild` is true.
 - Unchanged files move only when `full_rebuild` is true or the file is in `affected_paths` and `files[path].move` is true.
 - Taxonomy-only changes use `taxonomy_changed: true`.
 - Deleted files are removed from persisted assignments and regenerated indexes.
+
+## State
+
+Current state version is not backward-compatible with earlier versions. Older state files are ignored and rebuilt.
+
+State contains:
+
+- last scanned source file stats and hashes.
+- taxonomy, labels, Home settings, and assignments.
+- `llm_summaries`: cached DeepSeek outputs keyed by file SHA.
+- `merged_fragments`: deleted-source fragment records used to re-render collection pages.
 
 ## Reorg Destination
 

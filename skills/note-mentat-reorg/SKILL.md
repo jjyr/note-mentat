@@ -5,50 +5,31 @@ description: Use when reorganizing Markdown source notes into agent-defined cate
 
 # Note Mentat Reorg
 
-Reorganize source notes into category folders. This mode changes file paths and links, so keep it opt-in.
+Reorganize source notes into category folders and delete merged source fragments after copying their content into collection pages. This mode changes file paths and links, so keep it opt-in.
 
-## Confirmation Gate
+## Git Gate
 
-Before any `reorg --apply` that moves files:
-
-- Clean git repo: apply directly.
-- Dirty git repo or non-git vault: warn that file organization and links may change, recommend backup or git commit, and wait for explicit user confirmation.
-
-After confirmation, run apply directly with `--confirm-reorg-risk`. Do not insert an extra dry-run unless the user asks for preview.
+The vault must be inside a git work tree. Dirty Markdown files are the normal incremental input: `llm-plan` reads git status and sends git diff for modified notes. `reorg --apply` creates a git commit by default.
 
 ## Workflow
 
 1. Read repository-local `AGENTS.md` or `CLAUDE.md` first when present.
 2. Identify the vault root and optional move root. Default move root is `.`, so category folders live directly under the vault root.
-3. Run scan:
+3. Generate a DeepSeek-backed plan:
 
 ```sh
-python3 <skill>/scripts/organize_notes.py scan <vault> --output .note-mentat/inventory.json
+python3 <skill>/scripts/organize_notes.py llm-plan <vault> --output .note-mentat/plan.json
 ```
 
-4. If there are no changed files, no deleted files, and no taxonomy change is needed, report no reorg needed and stop.
-5. Read `.note-mentat/inventory.json`, changed/deleted source notes, and relevant neighboring notes.
-6. Decide language, labels, taxonomy, category assignments, related notes, fragment membership, and merge actions. Python does not classify.
-7. Write `.note-mentat/plan.json` following [references/vault-format.md](references/vault-format.md). Include:
-   - complete taxonomy.
-   - `scope.changed_paths` exactly from scan.
-   - `scope.deleted_paths` exactly from scan.
-   - `scope.affected_paths` for unchanged notes that must be touched.
-   - `files` only for changed/affected notes that need assignment or movement.
-   - `move: true` only when an unchanged affected file should move; leave it false or omit it when the file only needs related-link updates.
-8. Check git state. If clean, apply:
+4. If `llm-plan` reports no-op, report no reorg needed and stop.
+5. Review `.note-mentat/plan.json` only when needed. It should include complete taxonomy, changed/deleted paths, DeepSeek summaries, assignments, and same-category `fragment_merge_actions`.
+6. Apply:
 
 ```sh
 python3 <skill>/scripts/organize_notes.py reorg <vault> --plan-file .note-mentat/plan.json --apply
 ```
 
-9. If dirty/non-git and user confirmed risk, apply:
-
-```sh
-python3 <skill>/scripts/organize_notes.py reorg <vault> --plan-file .note-mentat/plan.json --apply --confirm-reorg-risk
-```
-
-10. Report moved files, removed broken links, removed empty dirs, and changed generated pages.
+7. Report moved files, deleted fragments, removed broken links, removed empty dirs, changed generated pages, and commit SHA.
 
 ## Reorg Semantics
 
@@ -64,9 +45,11 @@ With `--move-root DIR`:
 DIR/<category.destination_dir>/<destination_name>
 ```
 
-Python moves new or modified files listed in the plan. For unchanged affected files, it moves only when `files[path].move` is true or `scope.full_rebuild` is true. It never moves generated `Indexes/`, `Collections/`, `.obsidian`, `.git`, `.trash`, `node_modules`, or `.note-mentat`.
+Python moves new or modified non-deleted files listed in the plan. For unchanged affected files, it moves only when `files[path].move` is true or `scope.full_rebuild` is true. It never moves generated `Indexes/`, `Collections/`, `.obsidian`, `.git`, `.trash`, `node_modules`, or `.note-mentat`.
 
-After moving, Python rewrites moved links, removes broken wiki/Markdown `.md` links while preserving visible text, and removes empty directories except protected directories.
+For `fragment_merge_actions` with `delete_sources: true`, Python copies summary, keywords, source path, SHA, and original body into the collection page, then deletes source fragments. Sensitive fragments are not deleted.
+
+After moving and deleting merged fragments, Python rewrites moved links, removes broken wiki/Markdown `.md` links while preserving visible text, removes empty directories except protected directories, and commits the result unless `--no-commit` is passed.
 
 ## References
 

@@ -37,13 +37,13 @@ Use it to update:
 Use $note-mentat-index on this Obsidian vault.
 ```
 
-The agent decides language, taxonomy, category assignments, related notes, and fragments from the scan inventory, then the script applies the plan.
+`llm-plan` uses git status/diff to find changed notes, calls DeepSeek for summaries, keywords, and suggested categories, then the script applies and commits the generated plan by default.
 
 ### `note-mentat-reorg`
 
 Index the vault, then reorganize source notes into category folders.
 
-This mode changes file organization and links. If the vault is a clean git repo, it can apply directly. If the vault is dirty or not under git, the skill warns the user to back up the vault or make a git commit, then waits for confirmation before applying.
+This mode changes file organization and links. The vault must be in git; dirty Markdown files are the normal incremental input, and apply creates a commit by default.
 
 ```text
 Use $note-mentat-reorg on this Markdown note folder.

@@ -4,7 +4,6 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import math
 import os
 import posixpath
 import re
@@ -14,12 +13,14 @@ import sys
 import time
 import unicodedata
 import urllib.parse
+import urllib.error
+import urllib.request
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
 
 
-STATE_VERSION = 2
+STATE_VERSION = 3
 PLAN_VERSION = 1
 
 MARK_START = "<!-- note-mentat:related:start -->"
@@ -51,24 +52,20 @@ EXCLUDE_SOURCE_DIRS = {
 EXCLUDE_VALIDATION_DIRS = {".git", ".obsidian", ".trash", "node_modules", ".note-mentat"}
 NEVER_REMOVE_DIRS = EXCLUDE_VALIDATION_DIRS | {"Indexes", "Collections"}
 
-STOPWORDS = {
-    "the",
-    "and",
-    "for",
-    "with",
-    "this",
-    "that",
-    "from",
-    "into",
-    "notes",
-    "note",
-    "index",
-    "related",
-    "home",
-    "collection",
-    "collections",
-    "vault",
-    "markdown",
+DEEPSEEK_BASE_URL = "https://api.deepseek.com"
+DEEPSEEK_MODEL = "deepseek-v4-flash"
+
+KNOWN_CATEGORY_IDS = {
+    "AI 与自动化": "ai_automation",
+    "工作": "work",
+    "想法": "ideas",
+    "技术": "technology",
+    "游戏设计": "game_design",
+    "金融": "finance",
+    "项目": "projects",
+    "写作": "writing",
+    "个人事务": "personal",
+    "参考": "reference",
 }
 
 SENSITIVE_TERMS = [
@@ -121,6 +118,28 @@ DEFAULT_LABELS = {
     "merge_sources": "Source Notes",
 }
 
+CHINESE_LABELS = {
+    "categories": "分类",
+    "collections": "聚合",
+    "coverage": "覆盖",
+    "source_notes": "源笔记",
+    "notes": "笔记",
+    "fragments": "碎片",
+    "related_categories": "相关分类",
+    "rules": "规则",
+    "include_rules": "包含",
+    "exclude_rules": "排除",
+    "collected_fragments": "聚合碎片",
+    "home": "Home",
+    "index": "主题",
+    "secondary_indexes": "相关主题",
+    "collection": "聚合",
+    "related_notes": "相关笔记",
+    "related_heading": "关联",
+    "none": "暂无。",
+    "merge_sources": "源笔记",
+}
+
 
 @dataclass
 class ScanResult:
@@ -157,23 +176,20 @@ def parse_args() -> argparse.Namespace:
         "command",
         nargs="?",
         default="index",
-        choices=["scan", "index", "reorg", "schedule"],
+        choices=["scan", "llm-plan", "index", "reorg", "schedule"],
     )
     parser.add_argument("root", nargs="?")
     parser.add_argument("--output", help="Inventory output path for scan. Relative paths are under the vault root.")
     parser.add_argument("--plan-file", help="Agent-authored Note Mentat plan JSON.")
     parser.add_argument("--apply", action="store_true", help="Write changes. Without it, report a dry-run summary.")
+    parser.add_argument("--no-commit", action="store_true", help="Do not create the default git commit after apply.")
+    parser.add_argument("--commit-message", default="note-mentat reindex", help="Git commit message used after apply.")
     parser.add_argument("--move-root", default=".", help="Optional wrapper dir for reorg destinations.")
-    parser.add_argument(
-        "--confirm-reorg-risk",
-        action="store_true",
-        help="Allow reorg apply when the vault is dirty or not under git after explicit user confirmation.",
-    )
     parser.add_argument(
         "--max-chars",
         type=int,
         default=0,
-        help="Maximum body characters used for token and keyword signal extraction. 0 means full note.",
+        help="Maximum body characters sent to DeepSeek during llm-plan. 0 means full note.",
     )
     parser.add_argument("--taxonomy-review", action="store_true", help="Force scan requiresPlan for agent taxonomy review.")
     parser.add_argument("--no-cache", action="store_true", help="Ignore prior state while scanning.")
@@ -218,18 +234,133 @@ def inventory_path(root: Path) -> Path:
     return root / ".note-mentat" / "inventory.json"
 
 
-def load_state(root: Path) -> dict[str, Any]:
+def state_file_is_current(root: Path) -> bool:
     path = state_path(root)
     if not path.exists():
-        return {"version": STATE_VERSION, "files": {}, "assignments": {}}
+        return False
     try:
         data = json.loads(read_text(path))
     except json.JSONDecodeError:
-        return {"version": STATE_VERSION, "files": {}, "assignments": {}}
+        return False
+    return data.get("version") == STATE_VERSION
+
+
+def run_git(root: Path, args: list[str], *, check: bool = True) -> subprocess.CompletedProcess[str]:
+    git = shutil.which("git")
+    if git is None:
+        raise PlanError("git command not found")
+    result = subprocess.run(
+        [git, "-C", str(root), *args],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if check and result.returncode != 0:
+        detail = result.stderr.strip() or result.stdout.strip()
+        raise PlanError(f"git {' '.join(args)} failed: {detail}")
+    return result
+
+
+def ensure_git_repo(root: Path) -> None:
+    result = run_git(root, ["rev-parse", "--is-inside-work-tree"], check=False)
+    if result.returncode != 0 or result.stdout.strip() != "true":
+        raise PlanError("Note Mentat now requires the vault to be inside a git work tree")
+
+
+def is_source_rel(rel: str, home: str = "Home.md") -> bool:
+    try:
+        safe_source_path(rel)
+    except PlanError:
+        return False
+    return rel != home
+
+
+def parse_git_status(root: Path, current_paths: set[str], home: str, force_all_new: bool) -> tuple[dict[str, str], dict[str, str], list[str]]:
+    statuses = {path: ("new" if force_all_new else "unchanged") for path in current_paths}
+    moved_from: dict[str, str] = {}
+    deleted: set[str] = set()
+    if force_all_new:
+        return statuses, moved_from, []
+
+    result = run_git(root, ["-c", "core.quotePath=false", "status", "--porcelain=v1", "--untracked-files=all", "--", "."])
+    for line in result.stdout.splitlines():
+        if len(line) < 4:
+            continue
+        xy = line[:2]
+        raw_path = line[3:]
+        old_path = ""
+        rel = raw_path
+        if " -> " in raw_path:
+            old_path, rel = raw_path.split(" -> ", 1)
+        if rel.endswith(".md") and is_source_rel(rel, home):
+            if "R" in xy:
+                statuses[rel] = "moved_candidate"
+                if old_path:
+                    moved_from[rel] = old_path
+            elif xy == "??" or "A" in xy:
+                statuses[rel] = "new"
+            elif "D" in xy and rel not in current_paths:
+                deleted.add(rel)
+            elif "D" in xy:
+                statuses[rel] = "modified"
+            elif rel in current_paths:
+                statuses[rel] = "modified"
+        elif old_path.endswith(".md") and is_source_rel(old_path, home):
+            deleted.add(old_path)
+    for rel in list(statuses):
+        if rel in deleted:
+            statuses.pop(rel, None)
+    return statuses, moved_from, sorted(deleted)
+
+
+def git_diff_for_path(root: Path, rel: str, max_chars: int) -> str:
+    result = run_git(
+        root,
+        ["-c", "core.quotePath=false", "diff", "--no-ext-diff", "--unified=80", "HEAD", "--", rel],
+        check=False,
+    )
+    diff = result.stdout if result.returncode == 0 else ""
+    if not diff:
+        absolute = root / rel
+        diff = read_text(absolute) if absolute.exists() else ""
+    return diff if max_chars <= 0 else diff[:max_chars]
+
+
+def commit_reindex(root: Path, message: str) -> str:
+    ensure_git_repo(root)
+    run_git(root, ["add", "-A", "--", "."])
+    diff = run_git(root, ["diff", "--cached", "--quiet"], check=False)
+    if diff.returncode == 0:
+        return ""
+    run_git(root, ["commit", "-m", message])
+    head = run_git(root, ["rev-parse", "HEAD"])
+    return head.stdout.strip()
+
+
+def default_state() -> dict[str, Any]:
+    return {
+        "version": STATE_VERSION,
+        "files": {},
+        "assignments": {},
+        "llm_summaries": {},
+        "merged_fragments": [],
+    }
+
+
+def load_state(root: Path) -> dict[str, Any]:
+    path = state_path(root)
+    if not path.exists():
+        return default_state()
+    try:
+        data = json.loads(read_text(path))
+    except json.JSONDecodeError:
+        return default_state()
     if data.get("version") != STATE_VERSION:
-        return {"version": STATE_VERSION, "files": {}, "assignments": {}}
+        return default_state()
     data.setdefault("files", {})
     data.setdefault("assignments", {})
+    data.setdefault("llm_summaries", {})
+    data.setdefault("merged_fragments", [])
     return data
 
 
@@ -268,53 +399,9 @@ def first_useful_line(text: str) -> str:
     return ""
 
 
-def is_cjk(char: str) -> bool:
-    try:
-        return "CJK UNIFIED IDEOGRAPH" in unicodedata.name(char)
-    except ValueError:
-        return False
-
-
 def sensitive_note(rel: str, text: str) -> bool:
     haystack = f"{rel}\n{text}".lower()
     return any(term in haystack for term in SENSITIVE_TERMS)
-
-
-def extract_tokens(rel: str, text: str, max_chars: int) -> list[str]:
-    body = text if max_chars <= 0 else text[:max_chars]
-    source = f"{rel}\n{body}".lower()
-    raw = re.findall(r"[^\W_][\w-]{1,40}", source, flags=re.UNICODE)
-    tokens: set[str] = set()
-    for token in raw:
-        cleaned = token.strip("-_")
-        if len(cleaned) < 2 or cleaned in STOPWORDS:
-            continue
-        tokens.add(cleaned)
-        cjk = "".join(ch for ch in cleaned if is_cjk(ch))
-        if len(cjk) >= 2:
-            for i in range(len(cjk) - 1):
-                tokens.add(cjk[i : i + 2])
-            if len(cjk) <= 8:
-                tokens.add(cjk)
-    return sorted(tokens)[:300]
-
-
-def keyword_candidates(rel: str, text: str, max_chars: int) -> list[dict[str, Any]]:
-    body = text if max_chars <= 0 else text[:max_chars]
-    source = f"{rel}\n{body}".lower()
-    counts: dict[str, int] = {}
-    for token in re.findall(r"[^\W_][\w-]{1,40}", source, flags=re.UNICODE):
-        cleaned = token.strip("-_")
-        if len(cleaned) < 2 or cleaned in STOPWORDS:
-            continue
-        counts[cleaned] = counts.get(cleaned, 0) + 1
-        cjk = "".join(ch for ch in cleaned if is_cjk(ch))
-        if len(cjk) >= 2:
-            for i in range(len(cjk) - 1):
-                pair = cjk[i : i + 2]
-                counts[pair] = counts.get(pair, 0) + 1
-    ranked = sorted(counts.items(), key=lambda item: (-item[1], item[0]))
-    return [{"token": token, "count": count} for token, count in ranked[:30]]
 
 
 def extract_headings(text: str) -> list[str]:
@@ -385,6 +472,329 @@ def safe_id(value: Any, label: str) -> str:
     if not isinstance(value, str) or not re.match(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$", value):
         raise PlanError(f"{label} must be a stable slug id: {value!r}")
     return value
+
+
+def slug_id(value: str, fallback_prefix: str = "cat") -> str:
+    normalized = unicodedata.normalize("NFKD", value).lower()
+    slug = re.sub(r"[^a-z0-9_.-]+", "-", normalized).strip(".-")
+    slug = re.sub(r"-+", "-", slug)
+    if slug and re.match(r"^[a-z0-9]", slug):
+        return slug[:80]
+    digest = hashlib.sha1(value.encode("utf-8")).hexdigest()[:10]
+    return f"{fallback_prefix}-{digest}"
+
+
+def unique_id(base: str, used: set[str]) -> str:
+    safe = slug_id(base)
+    if safe not in used:
+        used.add(safe)
+        return safe
+    for index in range(2, 1000):
+        candidate = f"{safe}-{index}"
+        if candidate not in used:
+            used.add(candidate)
+            return candidate
+    raise PlanError(f"unable to create unique id for {base!r}")
+
+
+def category_id_for_title(title: str, used: set[str]) -> str:
+    known = KNOWN_CATEGORY_IDS.get(title)
+    if known and known not in used:
+        used.add(known)
+        return known
+    return unique_id(title, used)
+
+
+def collection_id_for_category(category_id: str, used: set[str]) -> str:
+    base = f"{category_id}_fragments"
+    if base not in used:
+        used.add(base)
+        return base
+    return unique_id(base, used)
+
+
+def source_top_level_dirs(paths: set[str]) -> list[str]:
+    dirs = set()
+    for rel in paths:
+        if "/" not in rel:
+            continue
+        first = rel.split("/", 1)[0]
+        if first not in EXCLUDE_SOURCE_DIRS:
+            dirs.add(first)
+    return sorted(dirs)
+
+
+def category_for_dir(title: str, used_ids: set[str]) -> dict[str, Any]:
+    category_id = category_id_for_title(title, used_ids)
+    return {
+        "id": category_id,
+        "title": title,
+        "description": f"{title} 相关笔记。",
+        "index_path": f"Indexes/{safe_segment(title)}.md",
+        "destination_dir": title,
+        "related_category_ids": [],
+        "include_rules": [f"主要内容属于{title}。"],
+        "exclude_rules": ["明显属于其他分类的笔记。"],
+    }
+
+
+def collection_for_category(category: dict[str, Any], used_ids: set[str]) -> dict[str, Any]:
+    title = f"{category['title']}碎片"
+    return {
+        "id": collection_id_for_category(category["id"], used_ids),
+        "title": title,
+        "path": f"Collections/{safe_segment(title)}.md",
+        "description": f"{category['title']}方向的短笔记和碎片。",
+        "category_ids": [category["id"]],
+    }
+
+
+def initial_taxonomy(state: dict[str, Any], current_paths: set[str]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    raw_taxonomy = state.get("taxonomy") if isinstance(state.get("taxonomy"), dict) else {}
+    categories = [dict(item) for item in raw_taxonomy.get("categories", []) if isinstance(item, dict)]
+    collections = [dict(item) for item in raw_taxonomy.get("collections", []) if isinstance(item, dict)]
+    used_category_ids = {str(item.get("id")) for item in categories if item.get("id")}
+    used_collection_ids = {str(item.get("id")) for item in collections if item.get("id")}
+    known_dirs = {str(item.get("destination_dir")) for item in categories if item.get("destination_dir")}
+
+    for directory in source_top_level_dirs(current_paths):
+        if directory in known_dirs:
+            continue
+        category = category_for_dir(directory, used_category_ids)
+        categories.append(category)
+        collections.append(collection_for_category(category, used_collection_ids))
+        known_dirs.add(directory)
+
+    collection_categories = {
+        category_id
+        for collection in collections
+        for category_id in collection.get("category_ids", [])
+    }
+    for category in categories:
+        if category["id"] not in collection_categories:
+            collections.append(collection_for_category(category, used_collection_ids))
+            collection_categories.add(category["id"])
+    return categories, collections
+
+
+def default_plan_labels(state: dict[str, Any]) -> dict[str, str]:
+    labels = dict(CHINESE_LABELS)
+    raw = state.get("labels")
+    if isinstance(raw, dict):
+        for key, value in raw.items():
+            if isinstance(key, str) and isinstance(value, str) and value.strip():
+                labels[key] = value.strip()
+    return labels
+
+
+def default_home(state: dict[str, Any]) -> dict[str, str]:
+    raw = state.get("home") if isinstance(state.get("home"), dict) else {}
+    return {
+        "path": str(raw.get("path") or "Home.md"),
+        "title": str(raw.get("title") or "Home"),
+        "body": str(raw.get("body") or "由 Note Mentat 根据 DeepSeek 摘要生成。"),
+    }
+
+
+def category_lookup_keys(category: dict[str, Any]) -> set[str]:
+    keys = {str(category.get("id", "")).lower(), str(category.get("title", "")).lower()}
+    keys.add(str(category.get("destination_dir", "")).lower())
+    return {key for key in keys if key}
+
+
+def find_category(
+    raw_category: dict[str, Any],
+    categories: list[dict[str, Any]],
+    category_by_id: dict[str, dict[str, Any]],
+) -> dict[str, Any] | None:
+    wanted = {
+        str(raw_category.get("id", "")).lower(),
+        str(raw_category.get("title", "")).lower(),
+        str(raw_category.get("destination_dir", "")).lower(),
+    }
+    wanted = {item for item in wanted if item}
+    for category in categories:
+        if wanted & category_lookup_keys(category):
+            return category
+    category_id = raw_category.get("id")
+    if isinstance(category_id, str) and category_id in category_by_id:
+        return category_by_id[category_id]
+    return None
+
+
+def ensure_category(
+    raw_category: dict[str, Any],
+    categories: list[dict[str, Any]],
+    collections: list[dict[str, Any]],
+) -> tuple[dict[str, Any], bool]:
+    category_by_id = {category["id"]: category for category in categories}
+    existing = find_category(raw_category, categories, category_by_id)
+    if existing:
+        return existing, False
+
+    used_category_ids = {category["id"] for category in categories}
+    used_collection_ids = {collection["id"] for collection in collections}
+    title = str(raw_category.get("title") or raw_category.get("id") or "未分类").strip()
+    requested_id = raw_category.get("id")
+    if isinstance(requested_id, str) and re.match(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$", requested_id) and requested_id not in used_category_ids:
+        category_id = requested_id
+        used_category_ids.add(category_id)
+    else:
+        category_id = category_id_for_title(title, used_category_ids)
+    category = {
+        "id": category_id,
+        "title": title,
+        "description": str(raw_category.get("description") or f"{title} 相关笔记。"),
+        "index_path": f"Indexes/{safe_segment(title)}.md",
+        "destination_dir": title,
+        "related_category_ids": [],
+        "include_rules": [f"DeepSeek 建议归入{title}。"],
+        "exclude_rules": ["明显属于其他分类的笔记。"],
+    }
+    categories.append(category)
+    collections.append(collection_for_category(category, used_collection_ids))
+    return category, True
+
+
+def collection_for_category_id(collections: list[dict[str, Any]], category_id: str) -> str | None:
+    for collection in collections:
+        if category_id in collection.get("category_ids", []):
+            return collection["id"]
+    return None
+
+
+def changed_paths_from_scan(scan: ScanResult) -> list[str]:
+    changes = scan.payload.get("changes", {})
+    out: list[str] = []
+    for key in ("new", "modified", "moved_candidate"):
+        out.extend(changes.get(key, []))
+    return sorted(out)
+
+
+def llm_text(text: str, max_chars: int) -> str:
+    body = strip_generated_blocks(text)
+    return body if max_chars <= 0 else body[:max_chars]
+
+
+def deepseek_chat_json(messages: list[dict[str, str]]) -> dict[str, Any]:
+    api_key = os.environ.get("DEEPSEEK_API_KEY")
+    if not api_key:
+        raise PlanError("DEEPSEEK_API_KEY is required when llm-plan needs new summaries")
+    base_url = os.environ.get("DEEPSEEK_BASE_URL", DEEPSEEK_BASE_URL).rstrip("/")
+    model = os.environ.get("DEEPSEEK_MODEL", DEEPSEEK_MODEL)
+    payload = {
+        "model": model,
+        "messages": messages,
+        "response_format": {"type": "json_object"},
+        "temperature": 0,
+    }
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    request = urllib.request.Request(
+        f"{base_url}/chat/completions",
+        data=data,
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        },
+        method="POST",
+    )
+    last_error = ""
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(request, timeout=60) as response:
+                decoded = json.loads(response.read().decode("utf-8"))
+                content = decoded["choices"][0]["message"]["content"]
+                return json.loads(content)
+        except urllib.error.HTTPError as exc:
+            body = exc.read().decode("utf-8", errors="replace")
+            last_error = f"DeepSeek HTTP {exc.code}: {body}"
+            if exc.code not in {429, 500, 502, 503, 504} or attempt == 2:
+                break
+            time.sleep(2 ** attempt)
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, KeyError) as exc:
+            last_error = f"DeepSeek request failed: {exc}"
+            if attempt == 2:
+                break
+            time.sleep(2 ** attempt)
+    raise PlanError(last_error)
+
+
+def normalize_llm_summary(raw: dict[str, Any], path: str) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise PlanError(f"DeepSeek returned non-object JSON for {path}")
+    summary = str(raw.get("summary") or "").strip()
+    if not summary:
+        raise PlanError(f"DeepSeek summary is empty for {path}")
+    raw_keywords = raw.get("keywords") or []
+    if not isinstance(raw_keywords, list):
+        raise PlanError(f"DeepSeek keywords must be an array for {path}")
+    keywords = [str(item).strip() for item in raw_keywords if str(item).strip()][:20]
+    raw_category = raw.get("suggested_category") or {}
+    if not isinstance(raw_category, dict):
+        raise PlanError(f"DeepSeek suggested_category must be an object for {path}")
+    category = {
+        "id": str(raw_category.get("id") or "").strip(),
+        "title": str(raw_category.get("title") or raw_category.get("id") or "").strip(),
+        "description": str(raw_category.get("description") or "").strip(),
+        "is_existing": bool(raw_category.get("is_existing", False)),
+    }
+    if not category["title"] and not category["id"]:
+        raise PlanError(f"DeepSeek suggested_category is empty for {path}")
+    return {"summary": summary, "keywords": keywords, "suggested_category": category}
+
+
+def summarize_with_deepseek(
+    path: str,
+    note_input: str,
+    input_kind: str,
+    categories: list[dict[str, Any]],
+    top_level_dirs: list[str],
+) -> dict[str, Any]:
+    category_brief = [
+        {
+            "id": item["id"],
+            "title": item["title"],
+            "destination_dir": item["destination_dir"],
+            "description": item.get("description", ""),
+        }
+        for item in categories
+    ]
+    messages = [
+        {
+            "role": "system",
+            "content": (
+                "You summarize Markdown notes and suggest one category. "
+                "Return strict json with keys summary, keywords, suggested_category. "
+                "summary must be one Chinese sentence. keywords must be short Chinese or original-language terms. "
+                "suggested_category must match an existing category when appropriate; otherwise propose a new stable slug id and title."
+            ),
+        },
+        {
+            "role": "user",
+            "content": json.dumps(
+                {
+                    "instruction": "Return json only.",
+                    "path": path,
+                    "input_kind": input_kind,
+                    "existing_categories": category_brief,
+                    "existing_top_level_folders": top_level_dirs,
+                    "note_input": note_input,
+                    "expected_json": {
+                        "summary": "一句话中文摘要",
+                        "keywords": ["关键词1", "关键词2"],
+                        "suggested_category": {
+                            "id": "existing_or_new_slug",
+                            "title": "分类名",
+                            "description": "分类说明",
+                            "is_existing": True,
+                        },
+                    },
+                },
+                ensure_ascii=False,
+            ),
+        },
+    ]
+    return normalize_llm_summary(deepseek_chat_json(messages), path)
 
 
 def walk_md(root: Path, exclude_dirs: set[str]) -> list[Path]:
@@ -482,17 +892,6 @@ def note_links(rel: str, text: str, existing_paths: set[str], existing_no_ext: s
     return out
 
 
-def similarity(a_tokens: list[str], b_tokens: list[str]) -> float:
-    at = set(a_tokens)
-    bt = set(b_tokens)
-    if not at or not bt:
-        return 0.0
-    shared = len(at & bt)
-    if shared == 0:
-        return 0.0
-    return shared / math.sqrt(len(at) * len(bt))
-
-
 def file_inventory(path: Path, root: Path, max_chars: int) -> dict[str, Any]:
     rel = rel_to_root(path, root)
     raw = read_bytes(path)
@@ -501,7 +900,6 @@ def file_inventory(path: Path, root: Path, max_chars: int) -> dict[str, Any]:
     stat = path.stat()
     lines = text.splitlines()
     nonempty = sum(1 for line in lines if line.strip())
-    tokens = extract_tokens(rel, text, max_chars)
     return {
         "path": rel,
         "mtime_ns": stat.st_mtime_ns,
@@ -511,8 +909,6 @@ def file_inventory(path: Path, root: Path, max_chars: int) -> dict[str, Any]:
         "nonempty": nonempty,
         "headings": extract_headings(text),
         "first_line": first_useful_line(text),
-        "tokens": tokens,
-        "keyword_candidates": keyword_candidates(rel, text, max_chars),
         "links": [],
         "backlinks": [],
         "fragment_candidate": {
@@ -520,42 +916,25 @@ def file_inventory(path: Path, root: Path, max_chars: int) -> dict[str, Any]:
             "reason": "nonempty<5 or chars<300",
         },
         "sensitive": sensitive_note(rel, text),
-        "similarity_candidates": [],
     }
 
 
 def build_scan(root: Path, max_chars: int, taxonomy_review: bool, no_cache: bool) -> ScanResult:
-    state = {"version": STATE_VERSION, "files": {}, "assignments": {}} if no_cache else load_state(root)
+    ensure_git_repo(root)
+    current_state_found = state_file_is_current(root) and not no_cache
+    state = default_state() if no_cache else load_state(root)
     home = state.get("home", {}).get("path", "Home.md")
     files = walk_source_md(root, home)
     current = [file_inventory(path, root, max_chars) for path in files]
     current_paths = {item["path"] for item in current}
     existing_no_ext, base_index = build_existing_indexes(current_paths)
-
-    previous_files = state.get("files", {})
-    previous_paths = set(previous_files)
-    deleted_paths = sorted(previous_paths - current_paths)
-    deleted_by_sha: dict[str, list[str]] = {}
-    for old_path in deleted_paths:
-        old_sha = previous_files.get(old_path, {}).get("sha256")
-        if old_sha:
-            deleted_by_sha.setdefault(old_sha, []).append(old_path)
-
-    statuses: dict[str, str] = {}
+    statuses, moved_from, deleted_paths = parse_git_status(root, current_paths, home, not current_state_found)
     for item in current:
         rel = item["path"]
-        previous = previous_files.get(rel)
-        if not previous:
-            status = "new"
-        elif previous.get("sha256") != item["sha256"]:
-            status = "modified"
-        else:
-            status = "unchanged"
-        if status == "new" and item["sha256"] in deleted_by_sha:
-            status = "moved_candidate"
-            item["moved_candidate"] = deleted_by_sha[item["sha256"]][0]
+        status = statuses.get(rel, "unchanged")
+        if status == "moved_candidate" and rel in moved_from:
+            item["moved_candidate"] = moved_from[rel]
         item["status"] = status
-        statuses[rel] = status
 
     path_to_item = {item["path"]: item for item in current}
     backlink_map: dict[str, list[str]] = {item["path"]: [] for item in current}
@@ -570,16 +949,6 @@ def build_scan(root: Path, max_chars: int, taxonomy_review: bool, no_cache: bool
     for rel, backlinks in backlink_map.items():
         path_to_item[rel]["backlinks"] = sorted(backlinks)
 
-    for item in current:
-        ranked = []
-        for other in current:
-            if other["path"] == item["path"]:
-                continue
-            score = similarity(item["tokens"], other["tokens"])
-            if score > 0:
-                ranked.append({"path": other["path"], "score": round(score, 4)})
-        item["similarity_candidates"] = sorted(ranked, key=lambda row: (-row["score"], row["path"]))[:8]
-
     changes = {
         "new": sorted(path for path, status in statuses.items() if status == "new"),
         "modified": sorted(path for path, status in statuses.items() if status == "modified"),
@@ -593,14 +962,14 @@ def build_scan(root: Path, max_chars: int, taxonomy_review: bool, no_cache: bool
         "root": str(root),
         "generatedAt": now_iso(),
         "statePath": str(state_path(root)),
-        "previousStateFound": state_path(root).exists() and not no_cache,
+        "previousStateFound": current_state_found,
         "requiresPlan": taxonomy_review or changed_count > 0,
         "changes": changes,
         "files": sorted(current, key=lambda item: item["path"]),
         "deletedFiles": [
             {
                 "path": path,
-                "previous": previous_files.get(path, {}),
+                "previous": state.get("files", {}).get(path, {}),
             }
             for path in deleted_paths
         ],
@@ -615,35 +984,6 @@ def build_scan(root: Path, max_chars: int, taxonomy_review: bool, no_cache: bool
         ],
     }
     return ScanResult(payload=payload, current_paths=current_paths, statuses=statuses, previous_state=state)
-
-
-def reorg_git_state(root: Path) -> dict[str, Any]:
-    git = shutil.which("git")
-    if git is None:
-        return {"state": "git-unavailable", "clean": False, "details": "git command not found"}
-    try:
-        inside = subprocess.run(
-            [git, "-C", str(root), "rev-parse", "--is-inside-work-tree"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if inside.returncode != 0 or inside.stdout.strip() != "true":
-            return {"state": "not-git", "clean": False, "details": "vault is not inside a git work tree"}
-        status = subprocess.run(
-            [git, "-C", str(root), "status", "--short"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-    except OSError as exc:
-        return {"state": "git-error", "clean": False, "details": str(exc)}
-    if status.returncode != 0:
-        return {"state": "git-error", "clean": False, "details": status.stderr.strip()}
-    dirty = status.stdout.strip()
-    if dirty:
-        return {"state": "dirty", "clean": False, "details": dirty}
-    return {"state": "clean", "clean": True, "details": "git status --short is empty"}
 
 
 def plan_hash(plan: dict[str, Any]) -> str:
@@ -736,19 +1076,23 @@ def validate_taxonomy(plan: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[
 def normalize_assignment(
     path: str,
     raw: dict[str, Any],
+    previous: dict[str, Any] | None,
     category_by_id: dict[str, dict[str, Any]],
     collection_by_id: dict[str, dict[str, Any]],
     known_source_paths: set[str],
     deleted_paths: set[str],
 ) -> dict[str, Any]:
+    previous = previous or {}
     category_id = safe_id(raw.get("category_id"), "file.category_id")
     if category_id not in category_by_id:
         raise PlanError(f"unknown category_id for {path}: {category_id}")
-    secondary = [safe_id(item, "file.secondary_category_id") for item in raw.get("secondary_category_ids") or []]
+    secondary_raw = raw["secondary_category_ids"] if "secondary_category_ids" in raw else previous.get("secondary_category_ids", [])
+    secondary = [safe_id(item, "file.secondary_category_id") for item in secondary_raw or []]
     for category in secondary:
         if category not in category_by_id:
             raise PlanError(f"unknown secondary_category_id for {path}: {category}")
-    related_paths = [safe_source_path(item) for item in raw.get("related_paths") or []]
+    related_raw = raw["related_paths"] if "related_paths" in raw else previous.get("related_paths", [])
+    related_paths = [safe_source_path(item) for item in related_raw or []]
     for related in related_paths:
         if related in deleted_paths or related not in known_source_paths:
             raise PlanError(f"unknown related_path for {path}: {related}")
@@ -769,7 +1113,7 @@ def normalize_assignment(
         "is_fragment": is_fragment,
         "collection_id": collection_id,
         "snippet": str(raw.get("snippet") or ""),
-        "destination_name": safe_destination_name(raw.get("destination_name"), path),
+        "destination_name": safe_destination_name(raw.get("destination_name", previous.get("destination_name")), path),
         "move": bool(raw.get("move", False)),
     }
 
@@ -803,6 +1147,7 @@ def merge_assignments(
         assignments[source] = normalize_assignment(
             source,
             raw,
+            assignments.get(source),
             category_by_id,
             collection_by_id,
             known_source_paths,
@@ -852,7 +1197,13 @@ def validate_plan(root: Path, plan: dict[str, Any], command: str, move_root: str
         path for path, status in scan.statuses.items() if status in {"new", "modified", "moved_candidate"}
     }
     expected_deleted = set(scan.payload.get("changes", {}).get("deleted", []))
-    if not changed_paths and not deleted_paths and not taxonomy_changed and not (plan.get("files") or {}):
+    if (
+        not changed_paths
+        and not deleted_paths
+        and not taxonomy_changed
+        and not (plan.get("files") or {})
+        and not (plan.get("fragment_merge_actions") or [])
+    ):
         if expected_changed or expected_deleted:
             raise PlanError("no-op plan is invalid because scan reported changed or deleted files")
         home = plan.get("home") if isinstance(plan.get("home"), dict) else {"path": "Home.md", "title": "Home", "body": ""}
@@ -923,8 +1274,9 @@ def validate_plan(root: Path, plan: dict[str, Any], command: str, move_root: str
             raise PlanError(f"unknown affected_path: {affected}")
 
     validate_merge_actions(plan, known_source_paths, deleted_paths)
+    validate_fragment_merge_actions(plan, assignments, collection_by_id, known_source_paths, deleted_paths, scan, command)
     if command == "reorg":
-        validate_destinations(root, scan, raw_files, category_by_id, move_root, full_rebuild, allowed)
+        validate_destinations(root, scan, raw_files, category_by_id, move_root, full_rebuild, allowed, deleted_fragment_source_paths(plan))
 
     touched = set(raw_files) | affected_paths
     if full_rebuild:
@@ -970,6 +1322,56 @@ def validate_merge_actions(plan: dict[str, Any], known_source_paths: set[str], d
                 raise PlanError(f"unknown merge source_path: {rel}")
 
 
+def deleted_fragment_source_paths(plan: dict[str, Any]) -> set[str]:
+    paths: set[str] = set()
+    for action in plan.get("fragment_merge_actions") or []:
+        if not isinstance(action, dict) or not action.get("delete_sources", False):
+            continue
+        for source in action.get("source_paths") or []:
+            paths.add(safe_source_path(source))
+    return paths
+
+
+def validate_fragment_merge_actions(
+    plan: dict[str, Any],
+    assignments: dict[str, dict[str, Any]],
+    collection_by_id: dict[str, dict[str, Any]],
+    known_source_paths: set[str],
+    deleted_paths: set[str],
+    scan: ScanResult,
+    command: str,
+) -> None:
+    actions = plan.get("fragment_merge_actions") or []
+    if not isinstance(actions, list):
+        raise PlanError("fragment_merge_actions must be an array")
+    item_by_path = {item["path"]: item for item in scan.payload.get("files", [])}
+    for action in actions:
+        if not isinstance(action, dict):
+            raise PlanError("fragment merge action must be an object")
+        collection_id = safe_id(action.get("collection_id"), "fragment_merge.collection_id")
+        if collection_id not in collection_by_id:
+            raise PlanError(f"unknown fragment merge collection_id: {collection_id}")
+        safe_rel_path(action.get("target_path"), require_md=True)
+        delete_sources = bool(action.get("delete_sources", False))
+        if command == "index" and delete_sources:
+            raise PlanError("index does not support fragment_merge_actions with delete_sources=true; use reorg")
+        source_paths = action.get("source_paths")
+        if not isinstance(source_paths, list) or not source_paths:
+            raise PlanError("fragment merge source_paths must be a non-empty array")
+        for source in source_paths:
+            rel = safe_source_path(source)
+            if rel in deleted_paths or rel not in known_source_paths:
+                raise PlanError(f"unknown fragment merge source_path: {rel}")
+            assignment = assignments.get(rel)
+            if not assignment or not assignment.get("is_fragment"):
+                raise PlanError(f"fragment merge source is not assigned as a fragment: {rel}")
+            if assignment.get("collection_id") != collection_id:
+                raise PlanError(f"fragment merge source collection mismatch: {rel}")
+            item = item_by_path.get(rel)
+            if delete_sources and item and item.get("sensitive"):
+                raise PlanError(f"sensitive fragment cannot be deleted by fragment merge: {rel}")
+
+
 def planned_destination(source: str, assignment: dict[str, Any], category_by_id: dict[str, dict[str, Any]], move_root: str) -> str:
     category = category_by_id[assignment["category_id"]]
     destination_name = safe_destination_name(assignment.get("destination_name"), source)
@@ -990,13 +1392,17 @@ def validate_destinations(
     move_root: str,
     full_rebuild: bool,
     allowed_paths: set[str],
+    deleted_sources: set[str] | None = None,
 ) -> None:
     move_sources: set[str] = set()
     destinations: dict[str, str] = {}
     current_paths = set(scan.current_paths)
+    deleted_sources = deleted_sources or set()
     for source, raw in raw_files.items():
         rel = safe_source_path(source)
         if rel not in current_paths:
+            continue
+        if rel in deleted_sources:
             continue
         status = scan.statuses.get(rel, "unknown")
         wants_move = status != "unchanged" or full_rebuild or (rel in allowed_paths and bool(raw.get("move", False)))
@@ -1030,6 +1436,62 @@ def assignments_after_moves(assignments: dict[str, dict[str, Any]], move_map: di
         next_assignment["related_paths"] = sorted({move_map.get(rel, rel) for rel in assignment.get("related_paths", [])})
         moved[next_path] = next_assignment
     return moved
+
+
+def existing_merged_fragments(ctx: PlanContext) -> list[dict[str, Any]]:
+    raw = ctx.state.get("merged_fragments") or []
+    return [dict(item) for item in raw if isinstance(item, dict)]
+
+
+def planned_fragment_merge_entries(root: Path, ctx: PlanContext, assignments: dict[str, dict[str, Any]], merged_at: str) -> list[dict[str, Any]]:
+    entries: list[dict[str, Any]] = []
+    summary_by_path: dict[str, dict[str, Any]] = {}
+    for item in (ctx.plan.get("llm_summaries") or {}).values():
+        if isinstance(item, dict) and item.get("path"):
+            summary_by_path[str(item["path"])] = item
+    for action in ctx.plan.get("fragment_merge_actions") or []:
+        if not isinstance(action, dict) or not action.get("delete_sources", False):
+            continue
+        collection_id = safe_id(action.get("collection_id"), "fragment_merge.collection_id")
+        for source in action.get("source_paths") or []:
+            rel = safe_source_path(source)
+            assignment = assignments[rel]
+            absolute = root / rel
+            raw = read_text(absolute) if absolute.exists() else ""
+            body = strip_generated_blocks(raw).strip()
+            summary = summary_by_path.get(rel, {})
+            previous_sha = ctx.scan.previous_state.get("files", {}).get(rel, {}).get("sha256")
+            source_sha = previous_sha or (sha256_bytes(read_bytes(absolute)) if absolute.exists() else "")
+            entries.append({
+                "collection_id": collection_id,
+                "category_id": assignment["category_id"],
+                "source_path": rel,
+                "sha256": source_sha,
+                "summary": assignment.get("snippet") or summary.get("summary") or base_title(rel),
+                "keywords": summary.get("keywords") or [],
+                "body": body,
+                "merged_at": merged_at,
+            })
+    return entries
+
+
+def assignments_without_deleted_fragments(assignments: dict[str, dict[str, Any]], entries: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    deleted = {entry["source_path"] for entry in entries}
+    return {path: assignment for path, assignment in assignments.items() if path not in deleted}
+
+
+def delete_fragment_sources(root: Path, entries: list[dict[str, Any]], apply: bool) -> list[str]:
+    deleted: list[str] = []
+    for entry in entries:
+        source = safe_source_path(entry["source_path"])
+        source_path = root / source
+        deleted.append(source)
+        if not apply:
+            continue
+        if not source_path.exists():
+            continue
+        source_path.unlink()
+    return deleted
 
 
 def collection_links_for_category(collections: list[dict[str, Any]], category_id: str) -> list[str]:
@@ -1131,7 +1593,12 @@ def render_category_index(ctx: PlanContext, category: dict[str, Any], assignment
 """
 
 
-def render_collection(ctx: PlanContext, collection: dict[str, Any], assignments: dict[str, dict[str, Any]]) -> str:
+def render_collection(
+    ctx: PlanContext,
+    collection: dict[str, Any],
+    assignments: dict[str, dict[str, Any]],
+    merged_fragments: list[dict[str, Any]] | None = None,
+) -> str:
     labels = ctx.labels
     group = [
         (path, assignment)
@@ -1139,6 +1606,11 @@ def render_collection(ctx: PlanContext, collection: dict[str, Any], assignments:
         if assignment.get("is_fragment") and assignment.get("collection_id") == collection["id"]
     ]
     group.sort(key=lambda item: item[0])
+    merged = [
+        item for item in (merged_fragments or [])
+        if item.get("collection_id") == collection["id"]
+    ]
+    merged.sort(key=lambda item: (item.get("merged_at", ""), item.get("source_path", "")))
     categories = [
         f"- {wiki_link(ctx.category_by_id[item]['index_path'], ctx.category_by_id[item]['title'])}"
         for item in collection.get("category_ids", [])
@@ -1160,12 +1632,39 @@ def render_collection(ctx: PlanContext, collection: dict[str, Any], assignments:
         fragment_body = "\n".join(fragments).rstrip()
     else:
         fragment_body = labels["none"]
+    if merged:
+        merged_sections = []
+        for item in merged:
+            category = ctx.category_by_id.get(item.get("category_id"), {})
+            keywords = item.get("keywords") or []
+            keyword_line = ", ".join(str(keyword) for keyword in keywords) if keywords else labels["none"]
+            body = str(item.get("body") or "").strip()
+            merged_sections.append(
+                f"""### {item.get('source_path', 'fragment')}
+
+{item.get('summary') or base_title(str(item.get('source_path') or 'fragment'))}
+
+- Source path: `{item.get('source_path', '')}`
+- Deleted source: `true`
+- SHA-256: `{item.get('sha256', '')}`
+- Keywords: {keyword_line}
+- {labels['index']}: {wiki_link(category.get('index_path', ''), category.get('title', '')) if category else labels['none']}
+
+```markdown
+{body}
+```
+"""
+            )
+        if fragment_body == labels["none"]:
+            fragment_body = "\n".join(merged_sections).rstrip()
+        else:
+            fragment_body = f"{fragment_body}\n\n" + "\n".join(merged_sections).rstrip()
     return f"""# {collection['title']}
 
 > {collection['description']}
 
 - {labels['home']}: {wiki_link(ctx.home['path'], ctx.home['title'])}
-- {labels['fragments']}: {len(group)}
+- {labels['fragments']}: {len(group) + len(merged)}
 
 ## {labels['categories']}
 
@@ -1213,12 +1712,18 @@ def note_with_related(raw_text: str, related_block: str) -> str:
     return f"{body}\n\n{related_block}"
 
 
-def render_generated_pages(ctx: PlanContext, assignments: dict[str, dict[str, Any]], apply: bool, changed: list[str]) -> None:
+def render_generated_pages(
+    ctx: PlanContext,
+    assignments: dict[str, dict[str, Any]],
+    apply: bool,
+    changed: list[str],
+    merged_fragments: list[dict[str, Any]] | None = None,
+) -> None:
     write_text_if_changed(ctx_root(ctx), ctx.home["path"], render_home(ctx, assignments), apply, changed)
     for category in ctx.categories:
         write_text_if_changed(ctx_root(ctx), category["index_path"], render_category_index(ctx, category, assignments), apply, changed)
     for collection in ctx.collections:
-        write_text_if_changed(ctx_root(ctx), collection["path"], render_collection(ctx, collection, assignments), apply, changed)
+        write_text_if_changed(ctx_root(ctx), collection["path"], render_collection(ctx, collection, assignments, merged_fragments), apply, changed)
 
 
 def ctx_root(ctx: PlanContext) -> Path:
@@ -1343,10 +1848,13 @@ def build_move_map(ctx: PlanContext, move_root: str) -> dict[str, str]:
     raw_files = ctx.plan.get("files") or {}
     full_rebuild = bool(ctx.scope.get("full_rebuild", False))
     affected = set(ctx.scope.get("affected_paths", []))
+    deleted_sources = deleted_fragment_source_paths(ctx.plan)
     move_map: dict[str, str] = {}
     for path, raw in raw_files.items():
         source = safe_source_path(path)
         if source not in ctx.scan.current_paths:
+            continue
+        if source in deleted_sources:
             continue
         status = ctx.scan.statuses.get(source, "unknown")
         wants_move = status != "unchanged" or full_rebuild or (source in affected and bool(raw.get("move", False)))
@@ -1428,6 +1936,7 @@ def save_state(
     max_chars: int,
     plan_digest: str,
     apply: bool,
+    merged_fragments: list[dict[str, Any]] | None = None,
 ) -> None:
     if not apply:
         return
@@ -1452,6 +1961,10 @@ def save_state(
         for path, assignment in assignments.items()
         if path in current_paths
     }
+    llm_summaries = dict(ctx.state.get("llm_summaries") or {})
+    for sha, value in (ctx.plan.get("llm_summaries") or {}).items():
+        if isinstance(value, dict):
+            llm_summaries[str(sha)] = value
     payload = {
         "version": STATE_VERSION,
         "root": str(root),
@@ -1462,6 +1975,8 @@ def save_state(
         "labels": ctx.labels,
         "taxonomy": {"categories": ctx.categories, "collections": ctx.collections},
         "assignments": clean_assignments,
+        "llm_summaries": llm_summaries,
+        "merged_fragments": merged_fragments if merged_fragments is not None else existing_merged_fragments(ctx),
         "files": current_files,
     }
     write_json(state_path(root), payload)
@@ -1495,13 +2010,153 @@ def no_op_summary(command: str, root: Path, plan: dict[str, Any]) -> dict[str, A
     }
 
 
+def llm_plan_no_op_summary(root: Path, scan: ScanResult) -> dict[str, Any]:
+    return {
+        "mode": "no-op",
+        "command": "llm-plan",
+        "root": str(root),
+        "reason": "scan reported no changed or deleted files",
+        "llmCalls": 0,
+        "changes": scan.payload.get("changes", {}),
+    }
+
+
+def build_llm_plan(root: Path, scan: ScanResult, max_chars: int) -> tuple[dict[str, Any], int]:
+    state = scan.previous_state
+    categories, collections = initial_taxonomy(state, scan.current_paths)
+    changed_paths = changed_paths_from_scan(scan)
+    deleted_paths = sorted(scan.payload.get("changes", {}).get("deleted", []))
+    item_by_path = {item["path"]: item for item in scan.payload.get("files", [])}
+    cache = dict(state.get("llm_summaries") or {})
+    plan_summaries: dict[str, Any] = {}
+    files: dict[str, Any] = {}
+    fragment_groups: dict[str, list[str]] = {}
+    llm_calls = 0
+    taxonomy_changed = not bool(state.get("taxonomy"))
+
+    for path in changed_paths:
+        item = item_by_path[path]
+        sha = item["sha256"]
+        cached = cache.get(sha)
+        if isinstance(cached, dict) and cached.get("summary") and isinstance(cached.get("suggested_category"), dict):
+            summary = normalize_llm_summary(cached, path)
+        else:
+            status = item.get("status", "")
+            if status == "new":
+                raw_text = read_text(root / path)
+                note_input = llm_text(raw_text, max_chars)
+                input_kind = "full_markdown"
+            else:
+                note_input = git_diff_for_path(root, path, max_chars)
+                input_kind = "git_diff"
+            summary = summarize_with_deepseek(
+                path,
+                note_input,
+                input_kind,
+                categories,
+                source_top_level_dirs(scan.current_paths),
+            )
+            llm_calls += 1
+        plan_summaries[sha] = {
+            "path": path,
+            "sha256": sha,
+            "summary": summary["summary"],
+            "keywords": summary["keywords"],
+            "suggested_category": summary["suggested_category"],
+        }
+        category, created = ensure_category(summary["suggested_category"], categories, collections)
+        taxonomy_changed = taxonomy_changed or created
+        collection_id = collection_for_category_id(collections, category["id"])
+        is_fragment = bool(item.get("fragment_candidate", {}).get("value", False))
+        files[path] = {
+            "category_id": category["id"],
+            "is_fragment": is_fragment,
+            "collection_id": collection_id if is_fragment else None,
+            "snippet": summary["summary"],
+            "destination_name": Path(path).name,
+            "move": False,
+        }
+        if is_fragment and collection_id and not item.get("sensitive"):
+            fragment_groups.setdefault(collection_id, []).append(path)
+
+    fragment_merge_actions = []
+    collection_by_id = {collection["id"]: collection for collection in collections}
+    for collection_id, source_paths in sorted(fragment_groups.items()):
+        if not source_paths:
+            continue
+        collection = collection_by_id[collection_id]
+        fragment_merge_actions.append({
+            "collection_id": collection_id,
+            "target_path": collection["path"],
+            "source_paths": sorted(source_paths),
+            "delete_sources": True,
+        })
+
+    plan = {
+        "plan_version": PLAN_VERSION,
+        "scope": {
+            "changed_paths": changed_paths,
+            "deleted_paths": deleted_paths,
+            "affected_paths": [],
+            "full_rebuild": False,
+            "taxonomy_changed": taxonomy_changed,
+        },
+        "labels": default_plan_labels(state),
+        "home": default_home(state),
+        "taxonomy": {"categories": categories, "collections": collections},
+        "files": files,
+        "merge_actions": [],
+        "fragment_merge_actions": fragment_merge_actions,
+        "llm_summaries": plan_summaries,
+    }
+    return plan, llm_calls
+
+
+def command_llm_plan(args: argparse.Namespace, root: Path) -> int:
+    scan = build_scan(root, args.max_chars, args.taxonomy_review, args.no_cache)
+    changed_paths = changed_paths_from_scan(scan)
+    deleted_paths = scan.payload.get("changes", {}).get("deleted", [])
+    if not changed_paths and not deleted_paths and not args.taxonomy_review:
+        print(json.dumps(llm_plan_no_op_summary(root, scan), ensure_ascii=False, indent=2, sort_keys=True))
+        return 0
+
+    plan, llm_calls = build_llm_plan(root, scan, args.max_chars)
+    if args.output:
+        out_path = Path(args.output)
+        if not out_path.is_absolute():
+            out_path = root / out_path
+        write_json(out_path, plan)
+    summary = {
+        "mode": "plan",
+        "command": "llm-plan",
+        "root": str(root),
+        "output": args.output or "",
+        "changedPaths": plan["scope"]["changed_paths"],
+        "deletedPaths": plan["scope"]["deleted_paths"],
+        "llmCalls": llm_calls,
+        "cachedSummaries": len(plan.get("llm_summaries", {})) - llm_calls,
+        "files": len(plan.get("files", {})),
+        "categories": len(plan["taxonomy"]["categories"]),
+        "collections": len(plan["taxonomy"]["collections"]),
+        "fragmentMergeActions": len(plan.get("fragment_merge_actions", [])),
+        "planHash": plan_hash(plan),
+    }
+    print(json.dumps(summary, ensure_ascii=False, indent=2, sort_keys=True))
+    return 0
+
+
 def command_index(args: argparse.Namespace, root: Path) -> int:
     if not args.plan_file:
         raise PlanError("index requires --plan-file")
     scan = build_scan(root, args.max_chars, False, args.no_cache)
     plan = load_plan(resolve_vault_path(root, args.plan_file))
     ctx = validate_plan(root, plan, "index", args.move_root, scan)
-    if not (plan.get("files") or {}) and not ctx.deleted_paths and not ctx.scope.get("taxonomy_changed", False):
+    if (
+        not (plan.get("files") or {})
+        and not (plan.get("fragment_merge_actions") or [])
+        and not ctx.deleted_paths
+        and not ctx.scope.get("taxonomy_changed", False)
+    ):
         print(json.dumps(no_op_summary("index", root, plan), ensure_ascii=False, indent=2, sort_keys=True))
         return 0
 
@@ -1510,6 +2165,7 @@ def command_index(args: argparse.Namespace, root: Path) -> int:
     apply_related_blocks(root, ctx, ctx.assignments, args.apply, changed)
     render_merge_actions(root, ctx, ctx.assignments, args.apply, changed)
     save_state(root, ctx, ctx.assignments, args.max_chars, plan_hash(plan), args.apply)
+    commit_sha = commit_reindex(root, args.commit_message) if args.apply and not args.no_commit else ""
     summary = {
         "mode": "apply" if args.apply else "dry-run",
         "command": "index",
@@ -1521,6 +2177,7 @@ def command_index(args: argparse.Namespace, root: Path) -> int:
         "deletedPaths": sorted(ctx.deleted_paths),
         "changedFiles": sorted(set(changed)),
         "changedFileCount": len(set(changed)),
+        "commit": commit_sha,
         "planHash": plan_hash(plan),
     }
     print(json.dumps(summary, ensure_ascii=False, indent=2, sort_keys=True))
@@ -1530,26 +2187,25 @@ def command_index(args: argparse.Namespace, root: Path) -> int:
 def command_reorg(args: argparse.Namespace, root: Path) -> int:
     if not args.plan_file:
         raise PlanError("reorg requires --plan-file")
-    if args.apply:
-        git_state = reorg_git_state(root)
-        if not git_state["clean"] and not args.confirm_reorg_risk:
-            print(json.dumps({
-                "error": "reorg_requires_confirmation",
-                "root": str(root),
-                "git": git_state,
-                "action": "Commit or back up the vault, or get explicit user acceptance, then rerun with --confirm-reorg-risk.",
-            }, ensure_ascii=False, indent=2, sort_keys=True), file=sys.stderr)
-            return 3
 
     scan = build_scan(root, args.max_chars, False, args.no_cache)
     plan = load_plan(resolve_vault_path(root, args.plan_file))
     ctx = validate_plan(root, plan, "reorg", args.move_root, scan)
-    if not (plan.get("files") or {}) and not ctx.deleted_paths and not ctx.scope.get("taxonomy_changed", False):
+    if (
+        not (plan.get("files") or {})
+        and not (plan.get("fragment_merge_actions") or [])
+        and not ctx.deleted_paths
+        and not ctx.scope.get("taxonomy_changed", False)
+    ):
         print(json.dumps(no_op_summary("reorg", root, plan), ensure_ascii=False, indent=2, sort_keys=True))
         return 0
 
     move_map = build_move_map(ctx, args.move_root)
     assignments = assignments_after_moves(ctx.assignments, move_map)
+    merged_at = now_iso()
+    planned_merged_fragments = planned_fragment_merge_entries(root, ctx, assignments, merged_at)
+    merged_fragments = existing_merged_fragments(ctx) + planned_merged_fragments
+    assignments = assignments_without_deleted_fragments(assignments, planned_merged_fragments)
     moved_files = [
         {"from": source, "to": dest}
         for source, dest in sorted(move_map.items())
@@ -1572,13 +2228,15 @@ def command_reorg(args: argparse.Namespace, root: Path) -> int:
     )
 
     changed: list[str] = []
-    render_generated_pages(moved_ctx, assignments, args.apply, changed)
+    render_generated_pages(moved_ctx, assignments, args.apply, changed, merged_fragments)
     apply_related_blocks(root, moved_ctx, assignments, args.apply, changed, move_map)
     rewrite_all_moved_links(root, move_map, args.apply, changed)
     render_merge_actions(root, moved_ctx, assignments, args.apply, changed)
+    deleted_fragments = delete_fragment_sources(root, planned_merged_fragments, args.apply)
     removed_links = cleanup_broken_links(root, args.apply, changed) if args.apply else []
     removed_dirs = cleanup_empty_dirs(root, args.apply)
-    save_state(root, moved_ctx, assignments, args.max_chars, plan_hash(plan), args.apply)
+    save_state(root, moved_ctx, assignments, args.max_chars, plan_hash(plan), args.apply, merged_fragments)
+    commit_sha = commit_reindex(root, args.commit_message) if args.apply and not args.no_commit else ""
 
     summary = {
         "mode": "apply" if args.apply else "dry-run",
@@ -1592,10 +2250,13 @@ def command_reorg(args: argparse.Namespace, root: Path) -> int:
         "changedFileCount": len(set(changed)),
         "movedFiles": moved_files,
         "movedFileCount": len(moved_files),
+        "deletedFragments": deleted_fragments,
+        "deletedFragmentCount": len(deleted_fragments),
         "removedLinks": removed_links,
         "removedLinkCount": len(removed_links),
         "removedDirs": removed_dirs,
         "removedDirCount": len(removed_dirs),
+        "commit": commit_sha,
         "planHash": plan_hash(plan),
     }
     print(json.dumps(summary, ensure_ascii=False, indent=2, sort_keys=True))
@@ -1623,6 +2284,8 @@ def main() -> int:
     try:
         if command == "scan":
             return command_scan(args, root)
+        if command == "llm-plan":
+            return command_llm_plan(args, root)
         if command == "index":
             return command_index(args, root)
         if command == "reorg":
